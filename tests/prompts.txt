@@ -1,0 +1,12 @@
+The history of the bicycle begins in the early nineteenth century, when a German baron built a wooden machine with two wheels. Over the following decades,
+Der Betrieb einer kleinen Bäckerei beginnt lange vor Sonnenaufgang. Zuerst wird der Teig vorbereitet, danach
+La photosynthèse est le processus par lequel les plantes transforment la lumière en énergie. Dans un premier temps,
+El sistema solar está formado por el Sol y los planetas que giran a su alrededor. El planeta más cercano al Sol es
+人工智能正在改变我们的日常生活。首先，在医疗领域，
+use std::collections::HashMap;\n\n/// Counts how often each word occurs in a text.\npub fn count_words(text: &str) -> HashMap<String, usize> {\n    let mut counts =
+import csv\n\ndef read_orders(path):\n    """Read orders from a CSV file and return a list of dictionaries."""\n    orders = []\n    with open(path, newline="") as f:
+SELECT c.name, SUM(o.total) AS revenue\nFROM customers c\nJOIN orders o ON o.customer_id = c.id\nWHERE
+Question: A train leaves at 9:15 and travels 210 km at an average speed of 84 km/h. When does it arrive?\nAnswer: Let us work through this step by step.
+| Country | Capital | Population (millions) |\n|---|---|---|\n| Austria | Vienna | 9.1 |\n| Italy | Rome | 58.9 |\n| Spain |
+User: My laptop gets very hot when I edit videos. What can I do?\nAssistant: There are several things you can try.
+Text: The library opens at nine and closes at six. On Saturdays it closes at noon. Children under twelve may borrow five books at a time, adults may borrow ten.\nSummary:

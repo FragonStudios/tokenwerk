@@ -1,0 +1,19 @@
+[package]
+name = "tokenwerk"
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+description = "LLM inference engine with host code and GPU kernels in Rust"
+repository = "https://github.com/FragonStudios/tokenwerk"
+
+[workspace]
+
+[dependencies]
+cuda-device = { git = "https://github.com/NVIDIA/cuda-rust", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
+cuda-host = { git = "https://github.com/NVIDIA/cuda-rust", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
+ahash = "0.8"
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+memmap2 = "0.9"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }

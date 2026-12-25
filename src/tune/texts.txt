@@ -1,0 +1,631 @@
+=== code
+use std::collections::VecDeque;
+
+/// Keeps the last `size` values and their mean.
+pub struct Window {
+    size: usize,
+    sum: f64,
+    values: VecDeque<f64>,
+}
+
+impl Window {
+    pub fn new(size: usize) -> Self {
+        Self { size, sum: 0.0, values: VecDeque::with_capacity(size) }
+    }
+
+    pub fn push(&mut self, value: f64) {
+=== code
+import argparse
+import json
+from pathlib import Path
+
+
+def merge(target: dict, extra: dict) -> dict:
+    """Merge two nested dictionaries. Values of `extra` win."""
+    result = dict(target)
+    for key, value in extra.items():
+=== code
+type Shape =
+  | { kind: "circle"; radius: number }
+  | { kind: "rectangle"; width: number; height: number }
+  | { kind: "triangle"; base: number; height: number };
+
+export function area(shape: Shape): number {
+  switch (shape.kind) {
+=== code
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct node {
+    char *key;
+    int value;
+    struct node *next;
+} node_t;
+
+typedef struct {
+    size_t count;
+    node_t **slots;
+} table_t;
+
+static unsigned long hash(const char *text) {
+    unsigned long sum = 5381;
+    while (*text) {
+        sum = sum * 33 + (unsigned char)*text++;
+    }
+    return sum;
+}
+
+int table_put(table_t *table, const char *key, int value) {
+=== code
+package queue
+
+import (
+	"errors"
+	"sync"
+)
+
+var ErrClosed = errors.New("queue is closed")
+
+type Queue[T any] struct {
+	mu     sync.Mutex
+	ready  *sync.Cond
+	items  []T
+	closed bool
+}
+
+func New[T any]() *Queue[T] {
+	q := &Queue[T]{}
+	q.ready = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *Queue[T]) Pop() (T, error) {
+=== code
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Rotates log files: keeps the newest five and compresses the others.
+folder="${1:-/var/log/app}"
+keep=5
+
+if [[ ! -d "$folder" ]]; then
+=== code
+CREATE TABLE sensors (
+    id          BIGINT PRIMARY KEY,
+    room        TEXT NOT NULL,
+    installed   DATE NOT NULL
+);
+
+CREATE TABLE readings (
+    sensor_id   BIGINT NOT NULL REFERENCES sensors (id),
+    taken_at    TIMESTAMP NOT NULL,
+    celsius     NUMERIC(5, 2) NOT NULL,
+    PRIMARY KEY (sensor_id, taken_at)
+);
+
+-- The warmest hour of every room in the last seven days
+WITH hourly AS (
+=== code
+public final class Interval {
+    private final int start;
+    private final int end;
+
+    public Interval(int start, int end) {
+        if (end < start) {
+            throw new IllegalArgumentException("end before start");
+        }
+        this.start = start;
+        this.end = end;
+    }
+
+    /** Joins all intervals that touch or overlap. */
+    public static List<Interval> join(List<Interval> intervals) {
+=== code
+from dataclasses import dataclass, field
+
+
+@dataclass(order=True)
+class Task:
+    priority: int
+    name: str = field(compare=False)
+    needs: list[str] = field(default_factory=list, compare=False)
+
+
+def schedule(tasks: list[Task]) -> list[str]:
+    """Order the tasks so that everything a task needs comes before it."""
+    done: set[str] = set()
+    order: list[str] = []
+=== prose
+The lighthouse on the northern cape had been without a keeper for eleven years when the lamp began to burn again. Nobody in the village spoke about it at first. The fishermen saw the light from their boats, counted the seconds between two flashes, and
+=== prose
+Salt was once so valuable that whole cities grew rich from it. Traders carried it over the mountains on mules, and every lord along the road asked for his share. In the Middle Ages
+=== prose
+Der Fluss führte seit Wochen kaum noch Wasser. Wo sonst die Kähne fuhren, lagen jetzt breite Bänke aus Kies in der Sonne, und die Kinder des Dorfes suchten dort nach alten Münzen. Eines Nachmittags
+=== prose
+Bees do not see the world as we do. Their eyes react to ultraviolet light, and many flowers carry patterns that only show in this part of the spectrum. A petal that looks plain yellow to us
+=== prose
+Le marché du samedi commence avant le lever du jour. Les producteurs arrivent des villages voisins, installent leurs tables sous les platanes et
+=== prose
+Glass is often described as a liquid that flows very slowly, and old church windows are named as the proof, because their panes are thicker at the bottom. The explanation is wrong. The panes are uneven because
+=== prose
+Dear Ms. Okafor,
+
+thank you for your letter of 3 May about the crack in the stairwell. Our engineer looked at the wall last Tuesday. She found that
+=== prose
+Der Buchdruck mit beweglichen Lettern veränderte Europa innerhalb weniger Jahrzehnte. Bücher, die ein Schreiber in Monaten kopiert hatte, lagen nun in Hunderten von Exemplaren vor. Die Folgen zeigten sich zuerst
+=== prose
+The night train left the capital at ten past eleven with only three passengers in the last carriage. One of them, a woman with a violin case, had asked the conductor twice whether the train would stop at the border. He had answered
+=== guide
+# tinycache
+
+A small key-value cache that lives in one file.
+
+## Installation
+
+```sh
+pip install tinycache
+```
+
+## Usage
+
+```python
+from tinycache import Cache
+
+cache = Cache("data.db", max_items=1000)
+cache.set("user:17", {"name": "Ada"}, ttl=60)
+print(cache.get("user:17"))
+```
+
+## Options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `max_items` | 10000 | how many entries are kept |
+| `ttl` | none |
+=== guide
+## Changing a bicycle tube
+
+1. Take the wheel out of the frame and let the remaining air out.
+2. Lift one side of the tyre over the rim with two tyre levers.
+3. Pull the old tube out and feel along the inside of the tyre for
+=== guide
+### POST /v1/bookings
+
+Creates a booking for a room.
+
+**Request body**
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `room_id` | string | yes | The room to book |
+| `starts_at` | string | yes | Start, ISO 8601 with time zone |
+| `ends_at` | string | yes | End, must be after `starts_at` |
+| `guests` | integer | no | Number of people, default 1 |
+
+**Example**
+
+```json
+{
+=== guide
+# Changelog
+
+All notable changes are listed here. The format follows Keep a Changelog.
+
+## [2.4.0] - 2025-03-18
+
+### Added
+- Export of reports as CSV files.
+- The command `status --json` for scripts.
+
+### Changed
+- Searching is about three times faster with long lists.
+
+### Fixed
+- The window kept its old size after
+=== guide
+## Wartung der Wärmepumpe
+
+Vor jeder Arbeit am Gerät ist die Stromzufuhr zu unterbrechen und gegen Wiedereinschalten zu sichern.
+
+- Luftfilter: alle drei Monate reinigen, einmal im Jahr tauschen
+- Kondensatablauf: vor dem Sommer auf
+=== guide
+NAME
+       splitlog - cut a log file into parts by time
+
+SYNOPSIS
+       splitlog [-h] [-o DIR] [-e EVERY] FILE
+
+DESCRIPTION
+       splitlog reads FILE line by line and writes the lines into new files, one for every EVERY of time.
+
+OPTIONS
+       -o DIR
+              Write the parts into DIR. The directory is created if it does not exist.
+
+       -e EVERY
+=== guide
+# How we review code
+
+A review answers two questions: does the change do what it says, and can the next person understand it?
+
+**Before you ask for a review**
+
+- Read your own diff once from top to bottom.
+- Run the tests.
+- Write down
+=== guide
+## Potato soup for four
+
+**Ingredients**
+
+- 800 g floury potatoes
+- 2 carrots
+- 1 leek
+- 1 litre of vegetable stock
+- 100 ml of cream
+
+**Method**
+
+Peel the potatoes and cut them into cubes of about two centimetres.
+=== guide
+## Setting up the backup server
+
+You need two machines in the same network and an account with administrator rights on both.
+
+### 1. Create a user for the backups
+
+```sh
+sudo adduser --system --group backup
+```
+
+### 2. Exchange the keys
+
+On the machine that
+=== talk
+User: I have 3 litres of a 40 % solution and want to thin it to 15 %. How much water do I need?
+Assistant: The amount of the dissolved substance stays the same, so
+=== talk
+User: Should I learn to play the piano or the guitar first? I am 34 and have never played anything.
+Assistant: Both are good first instruments. The answer depends on
+=== talk
+User: My function returns None although the print inside shows the right value.
+
+def total(items):
+    result = sum(items)
+    print(result)
+
+Assistant:
+=== talk
+Question: Anna is twice as old as Ben was when Anna was as old as Ben is now. Anna is 24. How old is Ben?
+Let us think about it step by step. Let Ben's age now be b.
+=== talk
+Nutzer: Mein Basilikum lässt nach ein paar Tagen immer die Blätter hängen, obwohl ich jeden Tag gieße. Was mache ich falsch?
+Assistent: Wahrscheinlich
+=== talk
+User: Compare renting and buying a flat if I will probably move in about five years.
+Assistant: Let me first list what matters over a period of five years.
+
+1.
+=== talk
+Question: A box holds 5 red, 4 blue and 3 green balls. Two balls are drawn without putting the first one back. What is the probability that both have the same colour?
+Reasoning: There are 12 balls, so the number of ways to draw two of them is
+=== talk
+User: Can you explain what a mutex is to somebody who has never programmed?
+Assistant: Imagine a small café with a single
+=== talk
+User: I want to run 10 km in under an hour. At the moment I need 68 minutes. Give me a plan for eight weeks.
+Assistant: You have to become about 48 seconds per kilometre faster. That is
+=== edit
+User: Here is the file src/stock.rs:
+
+```rust
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub name: String,
+    pub count: u32,
+    pub price: u64,
+}
+
+#[derive(Default)]
+pub struct Stock {
+    items: BTreeMap<String, Item>,
+}
+
+impl Stock {
+    pub fn add(&mut self, name: &str, count: u32, price: u64) {
+        let item = self.items.entry(name.to_string()).or_insert(Item {
+            name: name.to_string(),
+            count: 0,
+            price,
+        });
+        item.count += count;
+        item.price = price;
+    }
+
+    pub fn take(&mut self, name: &str, count: u32) -> Result<u64, String> {
+        let item = self.items.get_mut(name).ok_or(format!("no {name} in stock"))?;
+        if item.count < count {
+            return Err(format!("only {} of {name} left", item.count));
+        }
+        item.count -= count;
+        Ok(item.price * count as u64)
+    }
+
+    pub fn value(&self) -> u64 {
+        self.items.values().map(|item| item.price * item.count as u64).sum()
+    }
+}
+```
+
+Add a method `is_empty` that is true when no item has a count above zero. Return the whole file.
+Assistant: Here is the whole file with the new method:
+
+```rust
+=== edit
+User: This is app/mailer.py:
+
+```python
+import logging
+import smtplib
+from email.message import EmailMessage
+
+log = logging.getLogger(__name__)
+
+
+class Mailer:
+    def __init__(self, host, port, sender, timeout=10):
+        self.host = host
+        self.port = port
+        self.sender = sender
+        self.timeout = timeout
+
+    def build(self, to, subject, body):
+        message = EmailMessage()
+        message["From"] = self.sender
+        message["To"] = to
+        message["Subject"] = subject
+        message.set_content(body)
+        return message
+
+    def send(self, to, subject, body):
+        message = self.build(to, subject, body)
+        try:
+            with smtplib.SMTP(self.host, self.port, timeout=self.timeout) as server:
+                server.send_message(message)
+        except OSError as error:
+            log.error("mail to %s failed: %s", to, error)
+            return False
+        log.info("mail to %s sent", to)
+        return True
+```
+
+Let `send` try up to three times with a pause of one second between two attempts. Show the complete file.
+Assistant: `send` now tries up to three times:
+
+```python
+=== edit
+User: Please rename the function `calc` to `priceWithTax` everywhere in this file and give me the full result.
+
+```javascript
+import { readFile } from "node:fs/promises";
+
+const RATES = { food: 0.1, books: 0.1, other: 0.2 };
+
+export function calc(item) {
+  const rate = RATES[item.kind] ?? RATES.other;
+  return Math.round(item.price * (1 + rate) * 100) / 100;
+}
+
+export function total(items) {
+  return items.reduce((sum, item) => sum + calc(item) * item.count, 0);
+}
+
+export async function load(path) {
+  const text = await readFile(path, "utf8");
+  const items = JSON.parse(text);
+  for (const item of items) {
+    if (typeof item.price !== "number" || item.price < 0) {
+      throw new Error(`bad price for ${item.name}`);
+    }
+  }
+  return items;
+}
+
+export function print(items) {
+  for (const item of items) {
+    console.log(`${item.name.padEnd(20)} ${item.count} x ${calc(item).toFixed(2)}`);
+  }
+  console.log(`total ${total(items).toFixed(2)}`);
+}
+```
+Assistant: ```javascript
+=== edit
+User: File config/service.yaml:
+
+```yaml
+service:
+  name: thumbnails
+  port: 8080
+  workers: 4
+  log:
+    level: info
+    format: json
+storage:
+  kind: s3
+  bucket: thumbnails-prod
+  region: eu-central-1
+  prefix: v1/
+limits:
+  max_width: 4096
+  max_height: 4096
+  max_bytes: 20971520
+  timeout_seconds: 15
+cache:
+  enabled: true
+  ttl_seconds: 86400
+  max_entries: 50000
+```
+
+Set the number of workers to 8, the log level to warning and add a health check on /healthz every 10 seconds under `service`. Write the whole file again.
+Assistant: ```yaml
+service:
+  name: thumbnails
+=== edit
+User: The test `test_parse_empty` fails because `parse` raises an IndexError for an empty line. Here is parser.py:
+
+```python
+from typing import Iterator
+
+
+class ParseError(ValueError):
+    def __init__(self, line_number: int, reason: str):
+        super().__init__(f"line {line_number}: {reason}")
+        self.line_number = line_number
+
+
+def parse(text: str) -> Iterator[tuple[str, str]]:
+    for number, line in enumerate(text.splitlines(), start=1):
+        if line[0] == "#":
+            continue
+        key, separator, value = line.partition("=")
+        if not separator:
+            raise ParseError(number, "no equals sign")
+        if not key.strip():
+            raise ParseError(number, "no key")
+        yield key.strip(), value.strip()
+
+
+def load(path: str) -> dict[str, str]:
+    with open(path, encoding="utf-8") as file:
+        return dict(parse(file.read()))
+```
+
+Which lines have to change? Answer with the old and the new version of the function.
+Assistant: An empty line has no first character, so `line[0]` fails. Old version:
+
+```python
+def parse(text: str) -> Iterator[tuple[str, str]]:
+=== edit
+User: Translate the comments of this file into English and change nothing else.
+
+```c
+#include "ring.h"
+
+/* Legt einen leeren Ring an. Die Groesse muss eine Zweierpotenz sein. */
+int ring_init(struct ring *ring, unsigned size)
+{
+    if (size == 0 || (size & (size - 1)) != 0)
+        return -1;
+    ring->data = calloc(size, sizeof(*ring->data));
+    if (!ring->data)
+        return -1;
+    ring->mask = size - 1;
+    ring->head = 0;
+    ring->tail = 0;
+    return 0;
+}
+
+/* Haengt einen Wert hinten an. Gibt 0 zurueck, wenn kein Platz mehr ist. */
+int ring_push(struct ring *ring, int value)
+{
+    if (ring->head - ring->tail > ring->mask)
+        return 0;
+    ring->data[ring->head++ & ring->mask] = value;
+    return 1;
+}
+
+/* Nimmt den aeltesten Wert heraus. Gibt 0 zurueck, wenn der Ring leer ist. */
+int ring_pop(struct ring *ring, int *value)
+{
+    if (ring->head == ring->tail)
+        return 0;
+    *value = ring->data[ring->tail++ & ring->mask];
+    return 1;
+}
+```
+Assistant: ```c
+#include "ring.h"
+=== edit
+User: Correct the spelling mistakes in this text and return all of it.
+
+The new libary opens on the first of September. It has space for fourty thousand books, and every room gets its own readng corner. The old bulding will be used by the music school from January on. Members can borow up to ten books at a time and keep them for four weeks. Who returns a book too late pays twenty cents a day, but never more than the price of the book. Childern under twelve pay nothing. On Saturdays, voluntears read stories for the youngest visiters between ten and eleven. The café on the ground floor is open as long as the library itself, and the terrasse behind it can be rented for small partys in the evening.
+Assistant: The new library opens on the first of September.
+=== edit
+User: In this component the button should be disabled while the request is running. Give me the whole component.
+
+```tsx
+import { useState } from "react";
+import { subscribe } from "./api";
+
+type Props = { list: string; onDone: (address: string) => void };
+
+export function SignUp({ list, onDone }: Props) {
+  const [address, setAddress] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    setError(null);
+    try {
+      await subscribe(list, address);
+      onDone(address);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Something went wrong");
+    }
+  }
+
+  return (
+    <form onSubmit={submit}>
+      <label htmlFor="address">E-mail address</label>
+      <input
+        id="address"
+        type="email"
+        required
+        value={address}
+        onChange={(event) => setAddress(event.target.value)}
+      />
+      <button type="submit">Subscribe</button>
+      {error && <p role="alert">{error}</p>}
+    </form>
+  );
+}
+```
+Assistant: I added a state `isRunning` that is set around the request:
+
+```tsx
+=== edit
+User: Here is Makefile:
+
+```make
+CC ?= gcc
+CFLAGS ?= -O2 -Wall -Wextra
+PREFIX ?= /usr/local
+OBJECTS = main.o parse.o print.o table.o
+
+all: tabulate
+
+tabulate: $(OBJECTS)
+	$(CC) $(LDFLAGS) -o $@ $(OBJECTS)
+
+%.o: %.c table.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+install: tabulate
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -m 755 tabulate $(DESTDIR)$(PREFIX)/bin/tabulate
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/tabulate
+
+clean:
+	rm -f tabulate $(OBJECTS)
+
+.PHONY: all install uninstall clean
+```
+
+Add a target `test` that builds the program and then runs ./tests/run.sh. Print the full Makefile.
+Assistant: ```make
+CC ?= gcc
