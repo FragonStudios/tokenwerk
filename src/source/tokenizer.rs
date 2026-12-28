@@ -7,12 +7,22 @@ use tokenizers::{AddedToken, SplitDelimiterBehavior, Tokenizer};
 
 const ORDINARY_TOKEN: f64 = 1.0;
 
+pub fn encode(
+    tok: &Tokenizer,
+    first: Option<u32>,
+    text: &str,
+) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    let found = tok.encode(text, false).map_err(|e| e.to_string())?;
+    Ok(first.iter().chain(found.get_ids()).copied().collect())
+}
+
 pub struct BytePairs<'a> {
     pub tokens: &'a [String],
     pub kinds: &'a [f64],
     pub merges: &'a [String],
     pub words: &'a str,
     pub normalize: bool,
+    pub user_defined: Option<f64>,
 }
 
 impl BytePairs<'_> {
@@ -34,15 +44,38 @@ impl BytePairs<'_> {
         }
         tokenizer.with_pre_tokenizer(Some(Sequence::new(vec![split.into(), bytes.into()])));
         tokenizer.with_decoder(Some(bytes));
-        let special = self
+        let added = self
             .tokens
             .iter()
             .zip(self.kinds)
             .filter(|(_, kind)| **kind != ORDINARY_TOKEN);
-        let special: Vec<_> = special
-            .map(|(t, _)| AddedToken::from(t.clone(), true))
+        let added: Vec<_> = added
+            .map(|(t, kind)| AddedToken::from(t.clone(), Some(*kind) != self.user_defined))
             .collect();
-        tokenizer.add_special_tokens(&special);
+        tokenizer.add_tokens(&added);
         Ok(tokenizer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_model_with_a_first_token_gets_one() {
+        let tok = BytePairs {
+            tokens: &["a".into(), "b".into()],
+            kinds: &[1., 1.],
+            merges: &[],
+            words: "[a-z]+",
+            normalize: false,
+            user_defined: None,
+        }
+        .build()
+        .unwrap();
+        assert_eq!(encode(&tok, None, "ba").unwrap(), [1, 0]);
+        assert_eq!(encode(&tok, Some(2), "ba").unwrap(), [2, 1, 0]);
+        assert_eq!(encode(&tok, Some(2), "").unwrap(), [2]);
+        assert!(encode(&tok, None, "").unwrap().is_empty());
     }
 }

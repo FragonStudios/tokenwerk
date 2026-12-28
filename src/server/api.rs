@@ -1,8 +1,11 @@
-use super::chat::{Call, Chat, Message, Role};
+use super::chat::{Call, Chat, Image, Message, Role};
+use crate::picture;
 use serde_json::{Value, json};
 
 #[derive(Debug)]
 pub struct Asked {
+    pub(super) _body: Option<super::Reservation>,
+    _images: Option<super::Reservation>,
     pub chat: Chat,
     pub stream: bool,
     pub usage: bool,
@@ -27,6 +30,47 @@ fn text_of(content: &Value) -> Result<String, String> {
     }
 }
 
+fn content_of(
+    content: &Value,
+    role: Role,
+    format: Option<picture::Format>,
+) -> Result<(String, Vec<Image>), String> {
+    let Some(parts) = content.as_array() else {
+        return Ok((text_of(content)?, Vec::new()));
+    };
+    if !parts.iter().any(|part| part["type"] == "image_url") {
+        return Ok((text_of(content)?, Vec::new()));
+    }
+    if role != Role::User {
+        return Err("images are only supported in user messages".into());
+    }
+    let mut text = String::new();
+    let mut images = Vec::new();
+    for part in parts {
+        match part["type"].as_str() {
+            Some("text") => {
+                let part_text = part["text"].as_str().ok_or("text content needs text")?;
+                text.push_str(part_text);
+            }
+            Some("image_url") => {
+                let url = part["image_url"]["url"]
+                    .as_str()
+                    .ok_or("image_url needs a URL")?;
+                let prepared = picture::from_data_url(
+                    url,
+                    format.ok_or("images are disabled or unavailable")?,
+                )?;
+                images.push(Image {
+                    at: text.len(),
+                    picture: prepared.into(),
+                });
+            }
+            _ => return Err("only text and image content is supported".into()),
+        }
+    }
+    Ok((text, images))
+}
+
 fn call(value: &Value) -> Result<Call, String> {
     let function = &value["function"];
     let name = function["name"]
@@ -43,7 +87,7 @@ fn call(value: &Value) -> Result<Call, String> {
     })
 }
 
-fn message(value: &Value) -> Result<Message, String> {
+fn message(value: &Value, format: Option<picture::Format>) -> Result<Message, String> {
     let role = match value["role"].as_str() {
         Some("system" | "developer") => Role::System,
         Some("user") => Role::User,
@@ -55,9 +99,11 @@ fn message(value: &Value) -> Result<Message, String> {
     let reasoning = value["reasoning_content"]
         .as_str()
         .or(value["reasoning"].as_str());
+    let (content, images) = content_of(&value["content"], role, format)?;
     Ok(Message {
         role,
-        content: text_of(&value["content"])?,
+        content,
+        images,
         reasoning: reasoning.unwrap_or_default().into(),
         calls: calls
             .into_iter()
@@ -67,12 +113,68 @@ fn message(value: &Value) -> Result<Message, String> {
     })
 }
 
-pub fn read(body: &[u8]) -> Result<Asked, String> {
+#[derive(Debug)]
+pub struct ReadError(pub u16, pub String);
+
+impl From<String> for ReadError {
+    fn from(message: String) -> Self {
+        Self(400, message)
+    }
+}
+
+impl From<&str> for ReadError {
+    fn from(message: &str) -> Self {
+        Self(400, message.into())
+    }
+}
+
+fn reserve_images(
+    messages: &[Value],
+    images: bool,
+    bytes: usize,
+) -> Result<Option<super::Reservation>, ReadError> {
+    static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let parts = messages
+        .iter()
+        .filter_map(|m| m["content"].as_array())
+        .flatten();
+    let mut count = 0;
+    let mut other = bytes;
+    for part in parts.filter(|p| p["type"] == "image_url") {
+        count += 1;
+        if let Some(url) = part["image_url"]["url"].as_str() {
+            other = other.saturating_sub(url.len());
+        }
+    }
+    if other > super::http::MOST_BODY {
+        return Err(ReadError(
+            413,
+            "the body without image data is too large".into(),
+        ));
+    }
+    Ok(match count {
+        0 => None,
+        _ if !images => return Err("images are disabled or unavailable".into()),
+        1..=4 => Some(
+            super::Reservation::take(&ACTIVE, count, crate::picture::ACTIVE_IMAGES)
+                .ok_or_else(|| ReadError(503, "too many images in progress".into()))?,
+        ),
+        _ => return Err("at most four images per request".into()),
+    })
+}
+
+#[cfg(test)]
+pub fn read(body: &[u8], images: bool) -> Result<Asked, ReadError> {
+    read_for(body, images.then_some(picture::Format::Mistral))
+}
+
+pub fn read_for(body: &[u8], format: Option<picture::Format>) -> Result<Asked, ReadError> {
     let value: Value = serde_json::from_slice(body).map_err(|e| format!("not JSON: {e}"))?;
     let messages = value["messages"]
         .as_array()
         .filter(|list| !list.is_empty())
         .ok_or("messages is a list with at least one message")?;
+    let reservation = reserve_images(messages, format.is_some(), body.len())?;
     let kwargs = &value["chat_template_kwargs"];
     let effort = value["reasoning_effort"]
         .as_str()
@@ -105,8 +207,13 @@ pub fn read(body: &[u8]) -> Result<Asked, String> {
         _ => Vec::new(),
     };
     Ok(Asked {
+        _body: None,
+        _images: reservation,
         chat: Chat {
-            messages: messages.iter().map(message).collect::<Result<_, _>>()?,
+            messages: messages
+                .iter()
+                .map(|m| message(m, format))
+                .collect::<Result<_, _>>()?,
             tools,
             effort: effort.map(String::from),
             thinking,

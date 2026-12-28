@@ -4,13 +4,15 @@ mod crowd;
 mod file;
 mod knobs;
 mod search;
+#[cfg(test)]
+mod short;
 mod together;
 mod walk;
 
 use self::compare::{Judged, speed_of};
 use self::costs::Costs;
 use self::file::read_file;
-pub use self::file::{Origin, Stored, Tuned, folder, name_of, stored};
+pub use self::file::{Origin, Stored, Tuned, folder, stored};
 use self::search::drive;
 pub use self::together::{AtOnce, run_together, together};
 use self::walk::{Track, Walk};
@@ -38,7 +40,7 @@ const LONG: [&str; 11] = [
     include_str!("../rounds.rs"),
 ];
 const LENGTHS: [usize; 3] = [128, 4096, 32768];
-const ROOM: usize = 1024;
+pub const ROOM: usize = 1024;
 pub const CONTEXT: usize = LENGTHS[2] + ROOM;
 const WARM: usize = 1024;
 const TURNS: usize = 8;
@@ -69,12 +71,17 @@ fn split(all: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
-fn texts(encode: &dyn Fn(&str) -> Res<Vec<u32>>) -> Res<Vec<Text>> {
+fn texts(encode: &dyn Fn(&str) -> Res<Vec<u32>>, context: usize) -> Res<Vec<Text>> {
     let all = split(TEXTS);
     let text = |(i, &(kind, text)): (usize, &(&str, &str))| {
+        let mut ids = encode(text)?;
+        ids.truncate(context.saturating_sub(ROOM));
+        if ids.is_empty() {
+            return Err("tuning needs a nonempty prompt and room for writing".into());
+        }
         Ok(Text {
             kind: kind.into(),
-            ids: encode(text)?,
+            ids,
             is_kept_back: all[i + 1..].iter().all(|(other, _)| *other != kind),
         })
     };
@@ -154,7 +161,10 @@ impl Steps<'_> {
         let written = [used.first().zip(Some(&[][..])), used.last().zip(Some(far))];
         let written = written.into_iter().flatten();
         let written: Vec<_> = written
-            .map(|(text, before)| [before, &text.ids[..]].concat())
+            .map(|(text, before)| {
+                let room = self.job.context - ROOM - text.ids.len();
+                [&before[..before.len().min(room)], &text.ids[..]].concat()
+            })
             .collect();
         for knob in m.knobs() {
             if known(&self.tuned, knob.name).is_some() {
@@ -179,8 +189,11 @@ impl Steps<'_> {
         Ok(())
     }
 
-    fn measure_costs(&mut self, m: &mut dyn Model) -> Res<()> {
+    fn measure_costs(&mut self, m: &mut dyn Model, writing: bool) -> Res<()> {
         let mut lengths = LENGTHS.map(|n| n.min(self.job.context - ROOM)).to_vec();
+        if !writing {
+            lengths.truncate(1);
+        }
         lengths.dedup();
         for before in lengths {
             if self.tuned.costs.iter().any(|c| c.before == before) {
@@ -196,7 +209,12 @@ impl Steps<'_> {
 
     fn walk(&self, m: &mut dyn Model) -> Res<Vec<Track>> {
         let path = self.job.path.with_extension("walk");
-        let sum = sums::add(sums::START, TEXTS.as_bytes());
+        let sum = self
+            .texts
+            .iter()
+            .fold(sums::add(sums::START, TEXTS.as_bytes()), |sum, text| {
+                sums::add(sum, &text.ids.len().to_le_bytes())
+            });
         let Origin {
             driver,
             engine,
@@ -291,8 +309,11 @@ fn writing_knobs(m: &dyn Model) -> Vec<(&'static str, usize)> {
 }
 
 pub fn run(m: &mut dyn Model, job: &Job) -> Res<Tuned> {
+    if job.context <= ROOM {
+        return Err(format!("tuning needs more than {ROOM} tokens of context").into());
+    }
     let begun = read_file(&job.path, &job.origin).ok().flatten();
-    let texts = texts(job.encode)?;
+    let texts = texts(job.encode, job.context)?;
     let mut steps = Steps {
         long: long_text(job.encode, job.context)?,
         texts,
@@ -307,12 +328,20 @@ pub fn run(m: &mut dyn Model, job: &Job) -> Res<Tuned> {
     m.tune(0, Reading::Usual)?;
     read(m, &steps.long[..WARM.min(job.context - ROOM)])?;
     steps.turn_knobs(m)?;
-    steps.measure_costs(m)?;
     let offered = m.shipped();
     let most = m.most_guesses(0);
     let guesses = if offered.guessing.most > 0 { most } else { 0 };
     let copies = if offered.copying.is_off() { 0 } else { most };
-    if guesses + copies > 0 && steps.tuned.writing.is_none() {
+    let writing = guesses + copies > 0;
+    if writing
+        || job
+            .at_once
+            .as_ref()
+            .is_some_and(|a| a.most.min(m.slots()) > 1)
+    {
+        steps.measure_costs(m, writing)?;
+    }
+    if writing && steps.tuned.writing.is_none() {
         let tracks = steps.walk(m)?;
         let lengths = steps.tuned.costs.iter().map(|costs| costs.before);
         let used = steps.texts.iter().filter(|t| !t.is_kept_back).count();
@@ -357,7 +386,7 @@ mod tests {
         }
     }
 
-    fn job<'a>(name: &str, encode: &'a dyn Fn(&str) -> Res<Vec<u32>>) -> Job<'a> {
+    pub(super) fn job<'a>(name: &str, encode: &'a dyn Fn(&str) -> Res<Vec<u32>>) -> Job<'a> {
         let folder = std::env::temp_dir().join(format!("tokenwerk-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         Job {
@@ -370,14 +399,22 @@ mod tests {
         }
     }
 
-    fn made(text: &str) -> Res<Vec<u32>> {
+    pub(super) fn made(text: &str) -> Res<Vec<u32>> {
         let add = text.len() as u32 % 5;
         Ok(prompt().iter().map(|word| word + add).collect())
     }
 
     #[test]
+    fn short_context_rejects_tuning_before_measuring() {
+        let mut job = job("small", &made);
+        job.context = ROOM;
+        assert!(run(&mut Loop::new(true), &job).is_err());
+        assert!(!job.path.exists());
+    }
+
+    #[test]
     fn there_are_five_kinds_and_one_text_of_each_is_kept_back() {
-        let all = texts(&made).unwrap();
+        let all = texts(&made, CONTEXT).unwrap();
         assert_eq!(all.len(), 45);
         assert_eq!(all.iter().filter(|t| t.is_kept_back).count(), 5);
         for kind in ["code", "prose", "guide", "talk", "edit"] {
@@ -405,6 +442,40 @@ mod tests {
         let place = |length| steps.behind(&tracks, length, 2)[0].places[0].clone();
         assert_eq!([0, 22, 5000].map(|n| place(n).long), [0, 0, 21]);
         assert_eq!(place(5000).copied, 0);
+    }
+
+    #[test]
+    fn server_measures_once_then_reads_its_profile() {
+        let job = job("startup", &made);
+        let numbers = || crate::numbers::Numbers {
+            origin: job.origin.clone(),
+            place: Some(job.path.clone()),
+        };
+        let measure = |path, origin| {
+            assert_eq!(path, job.path);
+            assert_eq!(origin, job.origin);
+            run(&mut Loop::new(true), &job)
+        };
+        let first = numbers().for_server(measure);
+        let next = numbers().for_server(|_, _| panic!("unnecessary tuning"));
+        assert!(first.tuned().is_some());
+        assert_eq!(first.tuned(), next.tuned());
+        let mut missing = numbers();
+        missing.place = None;
+        assert!(
+            missing
+                .for_server(|_, _| panic!("no cache"))
+                .tuned()
+                .is_none()
+        );
+        let incomplete = Tuned::new(&job.origin);
+        incomplete.save(&job.path).unwrap();
+        assert!(numbers().for_server(measure).tuned().is_some());
+        let mut other = numbers();
+        other.origin.model = "different".into();
+        let fallback = other.for_server(|_, _| Err("measurement failed".into()));
+        assert!(fallback.tuned().is_none() && fallback.told().contains("measurement failed"));
+        std::fs::remove_dir_all(job.path.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -56,6 +56,29 @@ impl Space {
         }
     }
 
+    pub fn with_images(mut self, format: crate::picture::Format) -> Self {
+        use crate::{
+            models::{hybrid, mistral5},
+            picture,
+        };
+        let (fixed, values) = match format {
+            picture::Format::Mistral => {
+                let cells = (picture::MAX_SIDE / picture::CELL) as usize;
+                let retained =
+                    cells * cells * (mistral5::vision::TEXT + 3 * (picture::CELL as usize).pow(2));
+                (mistral5::vision::WEIGHT_BYTES + (1 << 30), retained)
+            }
+            picture::Format::Qwen => {
+                let cells = picture::qwen::MAX_CELLS as usize;
+                let retained = cells * (hybrid::vision::TEXT + 6 * 32 * 32 + 64);
+                (hybrid::vision::EXTRA_BYTES + (512 << 20), retained)
+            }
+        };
+        let decode = picture::MAX_PIXELS as usize * 8;
+        self.beside += fixed + picture::ACTIVE_IMAGES * (values * size_of::<f32>() + decode);
+        self
+    }
+
     pub fn taken(&self, slots: usize) -> usize {
         let room = &self.rooms[slots - 1];
         self.beside + room.weights + slots * room.slot
@@ -117,6 +140,20 @@ mod tests {
             beside: 0,
             rooms: (1..=64).map(room).collect(),
         }
+    }
+
+    #[test]
+    fn image_workspace_is_reserved_once_for_all_slots() {
+        let plain = space(80, 1_000_000_000);
+        let images = space(80, 1_000_000_000).with_images(crate::picture::Format::Mistral);
+        let qwen = space(80, 1_000_000_000).with_images(crate::picture::Format::Qwen);
+        assert!((1_900_000_000..2_200_000_000).contains(&(qwen.taken(1) - plain.taken(1))));
+        assert!(images.fitting() < plain.fitting());
+        assert!(images.taken(1) - plain.taken(1) >= 3_300_000_000 + (1 << 30));
+        assert_eq!(
+            images.taken(2) - plain.taken(2),
+            images.taken(8) - plain.taken(8)
+        );
     }
 
     #[test]

@@ -15,12 +15,39 @@ use std::time::Duration;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: tokenwerk --serve ADDRESS [--context N] [--together N] [--spare GIGABYTES] [--part N] [--pause SECONDS] [--keep MINUTES] [--name NAME] [--reading exact|usual] MODEL";
+const USAGE: &str = "usage: tokenwerk --serve ADDRESS [--context N] [--together N] [--spare GIGABYTES] [--part N] [--pause SECONDS] [--keep MINUTES] [--no-images] [--name NAME] [--reading exact|usual] MODEL";
 const TOGETHER: usize = 16;
 const KEEP: f64 = 30.0;
 
 fn copies_for(minutes: f64) -> usize {
     if minutes > 0.0 { COPIES } else { 0 }
+}
+
+struct Trial {
+    model: Box<dyn Model>,
+    defaults: Vec<crate::models::Knob>,
+}
+
+impl Trial {
+    fn new(model: Box<dyn Model>) -> Self {
+        Self {
+            defaults: model.knobs(),
+            model,
+        }
+    }
+
+    fn reuse(mut self, slots: usize) -> Res<Option<Box<dyn Model>>> {
+        if self.model.slots() != slots {
+            return Ok(None);
+        }
+        for slot in 0..slots {
+            self.model.wipe(slot)?;
+        }
+        for knob in self.defaults {
+            self.model.turn(knob.name, knob.now)?;
+        }
+        Ok(Some(self.model))
+    }
 }
 
 struct Running {
@@ -32,7 +59,7 @@ struct Running {
 
 impl Running {
     fn new(mut model: Box<dyn Model>, context: usize, rules: Rules, minutes: f64) -> Res<Self> {
-        model.tune(rules.alone.guessing.most, rules.reading)?;
+        model.tune(rules.drafts(model.slots()), rules.reading)?;
         let holding = model.hold_copies(copies_for(minutes))?;
         let kept = Kept::new(model.slots(), holding, 60.0 * minutes);
         Ok(Self {
@@ -87,12 +114,14 @@ impl Engine for Running {
 
 pub fn main(args: impl Iterator<Item = String>) -> Res<()> {
     let mut args = args;
+    let mut images = true;
     let (mut address, mut name, mut path) = (None, None, None);
     let (mut context, mut reading) = (CONTEXT, Reading::Exact);
     let (mut asked, mut spare) = (None, None);
     let (mut part, mut pause, mut minutes) = (PART, PAUSE, KEEP);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--no-images" => images = false,
             "--serve" => address = args.next(),
             "--context" => context = args.next().ok_or(USAGE)?.parse()?,
             "--together" => asked = Some(args.next().ok_or(USAGE)?.parse()?),
@@ -120,6 +149,7 @@ pub fn main(args: impl Iterator<Item = String>) -> Res<()> {
         return Err(USAGE.into());
     }
     let source = source::open(&path)?;
+    let images = images && source.has_vision();
     let recipe = source.recipe()?;
     let form = recipe.form().ok_or("no chat form for this model yet")?;
     let last = recipe.last_token();
@@ -127,21 +157,93 @@ pub fn main(args: impl Iterator<Item = String>) -> Res<()> {
         let stem = path.file_stem().unwrap_or(path.as_os_str());
         stem.to_string_lossy().into_owned()
     });
-    let mut tokenizer = source.tokenizer()?;
-    tokenizer.set_encode_special_tokens(true);
-    let whole = context.next_multiple_of(256);
-    let stored = match Numbers::of(&path, source.as_ref(), None) {
-        Ok(numbers) => numbers.stored(),
+    let limit = recipe.most_context();
+    if !(1..=limit).contains(&context) {
+        return Err(format!("context must be in 1..={limit}").into());
+    }
+    let whole = context
+        .checked_next_multiple_of(256)
+        .ok_or("context length overflow")?
+        .min(limit);
+    let mut endings = vec![last];
+    endings.extend(recipe.extra_stops());
+    let mut speaker = Speaker::new(images, source.tokenizer()?, form, endings)?;
+    let file = source::size_of(&path)? + source.expansion(images);
+    if images {
+        source.check_vision()?;
+    }
+    let room = |length| -> Res<Space> {
+        let space = Space::of(&recipe, file, length, copies_for(minutes), spare)?;
+        Ok(match speaker.image_format() {
+            Some(format) => space.with_images(format),
+            None => space,
+        })
+    };
+    let space = room(whole)?;
+    eprintln!("{}", space.told());
+    let most = space.most()?;
+    let mut measured = None;
+    let stored = match Numbers::of(source.as_ref(), None) {
+        Ok(numbers) => numbers.for_server(|path, origin| {
+            let context = tune::CONTEXT.min(recipe.most_context());
+            let most = if whole < context {
+                room(context)?.most()?.min(most)
+            } else {
+                most
+            };
+            let capacity = if most == 1 {
+                whole.max(context)
+            } else {
+                context
+            };
+            let mut trial =
+                Trial::new(
+                    source
+                        .recipe()?
+                        .load(source.as_ref(), None, capacity, None, most)?,
+                );
+            let encode =
+                |text: &str| source::encode(&speaker.tokenizer, recipe.first_token(), text);
+            let tuned = tune::run(
+                trial.model.as_mut(),
+                &tune::Job {
+                    path,
+                    origin,
+                    encode: &encode,
+                    end: last,
+                    context,
+                    at_once: Some(tune::AtOnce {
+                        most,
+                        memory: Box::new(|count| space.taken(count)),
+                    }),
+                },
+            )?;
+            if capacity == whole {
+                measured = Some(trial);
+            }
+            Ok(tuned)
+        }),
         Err(why) => tune::Stored::Unknown(why.to_string()),
     };
+    speaker.tokenizer.set_encode_special_tokens(true);
     let found = stored.tuned().and_then(|tuned| tuned.together);
-    let asked = asked.or(found).unwrap_or(TOGETHER);
-    let file = source::size_of(&path)?;
-    let space = Space::of(&recipe, file, whole, copies_for(minutes), spare)?;
-    eprintln!("{}", space.told());
-    let (slots, line) = space.lowered(asked)?;
+    let (slots, line) = space.lowered(asked.or(found).unwrap_or(TOGETHER))?;
     line.iter().for_each(|line| eprintln!("{line}"));
-    let mut model = recipe.load(source.as_ref(), None, whole, None, slots)?;
+    let ready = measured
+        .filter(|_| stored.tuned().is_some())
+        .map(|trial| trial.reuse(slots))
+        .transpose()?
+        .flatten();
+    let mut model = match ready {
+        Some(model) => {
+            eprintln!("reusing the model loaded for automatic tuning");
+            model
+        }
+        None => recipe.load(source.as_ref(), None, whole, None, slots)?,
+    };
+    if images {
+        model.enable_images(source.as_ref())?;
+    }
     let usual = tune::apply(model.as_mut(), stored.tuned())?;
     let rule = |count| tune::together(model.as_ref(), &usual, stored.tuned(), count).now;
     let rules = Rules {
@@ -153,19 +255,25 @@ pub fn main(args: impl Iterator<Item = String>) -> Res<()> {
     };
     let listener = TcpListener::bind(&address)?;
     eprintln!(
-        "serving {name} on {address}, context {context}, up to {} requests at once, {}",
+        "serving {name} on {address}, images {images}, context {context}, up to {} requests at once, {}",
         model.slots(),
         stored.told()
     );
-    let speaker = Speaker {
-        tokenizer,
-        form,
-        last,
-    };
-    speaker.known(speaker.form.required())?;
     let mut running = Running::new(model, context, rules, minutes)?;
     let left = memory_of(&*CudaContext::new(0)?)?.free;
     running.memory = space.free.saturating_sub(left);
     serve(listener, name, speaker, &mut running);
     Err("the engine failed several times in a row".into())
+}
+
+#[test]
+fn reuse_requires_matching_slots_and_restores_factory_settings() -> Res<()> {
+    let make = || Trial::new(Box::new(crate::rounds::tests::Loop::new(false)));
+    assert!(make().reuse(2)?.is_none());
+    let mut trial = make();
+    let initial = trial.model.chunk();
+    trial.model.turn("chunk", 16)?;
+    assert_ne!(trial.model.chunk(), initial);
+    assert_eq!(trial.reuse(1)?.unwrap().chunk(), initial);
+    Ok(())
 }

@@ -39,6 +39,7 @@ pub struct Weights {
     pub packed: Option<Packed>,
     pub doubled: Option<Pair>,
     pub sheet: Option<Pair>,
+    pub(super) signs: Option<DeviceBuffer<f32>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -85,6 +86,7 @@ impl Device {
             packed,
             doubled,
             sheet,
+            signs: None,
         })
     }
 

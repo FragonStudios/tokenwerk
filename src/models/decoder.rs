@@ -1,18 +1,15 @@
+use super::block::{Block, Reading, Work, rope_table};
 use super::qwen3::Config;
 use super::{Knob, Model, check_tokens};
-use crate::device::{Batch, Device, Res, Single, Weights, grid, ptr};
+use crate::device::{Device, Res, Weights, grid, ptr};
 use crate::format::{Brain, Half};
-use crate::kernels::{
-    ADD, ATTEND_BLOCK, BLOCK, GATE, GROUP, HEAD, MAX_KEYS, MAX_PARTS, NORM, PLAIN, SILU, STORE,
-    attention,
-};
+use crate::kernels::{ATTEND_BLOCK, GROUP, HEAD, MAX_KEYS, MAX_PARTS, attention};
 use crate::matrix::{Matrix, Storage};
 use crate::rounds::Copying;
 use crate::source::Source;
 use cuda_core::{DeviceBuffer, LaunchConfig};
 
 const CHUNK: usize = 1024;
-const READ_TOKENS: &str = "read_tokens";
 const MOST_COPIED: usize = 7;
 const COPYING: Copying = Copying {
     sure: 0.97,
@@ -22,14 +19,9 @@ const COPYING: Copying = Copying {
 };
 
 struct Layer {
-    input_norm: DeviceBuffer<f32>,
-    qkv: Weights,
+    block: Block,
     query_norm: DeviceBuffer<f32>,
     key_norm: DeviceBuffer<f32>,
-    output: Weights,
-    ffn_norm: DeviceBuffer<f32>,
-    gate_up: Weights,
-    down: Weights,
     keys: DeviceBuffer<u16>,
     values: DeviceBuffer<u16>,
 }
@@ -37,7 +29,7 @@ struct Layer {
 pub struct Decoder {
     cfg: Config,
     context: usize,
-    chunk: usize,
+    chunk: Reading<CHUNK>,
     device: Device,
     attention: attention::gpu::LoadedModule,
     half_core: bool,
@@ -46,28 +38,9 @@ pub struct Decoder {
     layers: Vec<Layer>,
     rope: DeviceBuffer<f32>,
     ids: DeviceBuffer<u32>,
-    hidden: DeviceBuffer<f32>,
-    wide: DeviceBuffer<f32>,
-    mixed: DeviceBuffer<f32>,
+    work: Work,
     pieces: DeviceBuffer<f32>,
     weights: DeviceBuffer<f32>,
-    high: DeviceBuffer<u16>,
-    low: DeviceBuffer<u16>,
-    gated_high: DeviceBuffer<u16>,
-    gated_low: DeviceBuffer<u16>,
-}
-
-fn rope_table(context: usize, theta: f64) -> Vec<f32> {
-    let width = HEAD as usize;
-    let mut table = vec![0f32; context * width];
-    for (position, row) in table.chunks_exact_mut(width).enumerate() {
-        for i in 0..width / 2 {
-            let angle = position as f64 * theta.powf(-2.0 * i as f64 / width as f64);
-            row[i] = angle.cos() as f32;
-            row[width / 2 + i] = angle.sin() as f32;
-        }
-    }
-    table
 }
 
 fn copying_with(mut storages: impl Iterator<Item = Storage>) -> Copying {
@@ -117,60 +90,44 @@ impl Decoder {
                 (name(names.value), kv_dim),
             ];
             layers.push(Layer {
-                input_norm: vector(name(names.input_norm), hidden)?,
-                qkv: matrix(&qkv, hidden)?,
+                block: Block {
+                    input_norm: vector(name(names.input_norm), hidden)?,
+                    qkv: matrix(&qkv, hidden)?,
+                    output: matrix(&[(name(names.output), hidden)], query_dim)?,
+                    ffn_norm: vector(name(names.ffn_norm), hidden)?,
+                    gate_up: matrix(&[(name(names.gate), ffn), (name(names.up), ffn)], hidden)?,
+                    down: matrix(&[(name(names.down), hidden)], ffn)?,
+                },
                 query_norm: vector(name(names.query_norm), head)?,
                 key_norm: vector(name(names.key_norm), head)?,
-                output: matrix(&[(name(names.output), hidden)], query_dim)?,
-                ffn_norm: vector(name(names.ffn_norm), hidden)?,
-                gate_up: matrix(&[(name(names.gate), ffn), (name(names.up), ffn)], hidden)?,
-                down: matrix(&[(name(names.down), hidden)], ffn)?,
                 keys: device.zeroed(context * kv_dim)?,
                 values: device.zeroed(context * kv_dim)?,
             });
         }
-        let widest_input = hidden.max(query_dim);
         Ok(Self {
             context,
-            chunk: CHUNK,
+            chunk: Reading(CHUNK),
             attention: attention::gpu::load(&device.context)?,
             half_core: half_core == Some(true),
             embed,
             norm,
             layers,
-            rope: device.vector(&rope_table(context, cfg.theta))?,
+            rope: device.vector(&rope_table(context, cfg.theta, HEAD as usize))?,
             ids: device.zeroed(CHUNK)?,
-            hidden: device.zeroed(CHUNK * hidden)?,
-            wide: device.zeroed((2 * ffn).max(CHUNK * (query_dim + 2 * kv_dim)))?,
-            mixed: device.zeroed(query_dim)?,
+            work: Work::new(
+                &device,
+                CHUNK,
+                hidden,
+                ffn,
+                query_dim + 2 * kv_dim,
+                query_dim,
+                half_core == Some(true),
+            )?,
             pieces: device.zeroed(MAX_PARTS * query_dim)?,
             weights: device.zeroed(MAX_PARTS * cfg.heads)?,
-            high: device.zeroed(CHUNK * widest_input)?,
-            low: device.zeroed(CHUNK * widest_input)?,
-            gated_high: device.zeroed(CHUNK * ffn)?,
-            gated_low: device.zeroed(CHUNK * ffn)?,
             cfg,
             device,
         })
-    }
-
-    fn normalize(&self, tokens: usize, norm: &DeviceBuffer<f32>) -> Res<()> {
-        let (high, low, hidden) = (ptr(&self.high), ptr(&self.low), ptr(&self.hidden));
-        let (s, g, cols, eps) = (
-            &self.device.stream,
-            &self.device.dense,
-            self.cfg.hidden as u32,
-            self.cfg.eps,
-        );
-        self.device
-            .timed("normalize", 8 * tokens * self.cfg.hidden, || unsafe {
-                let blocks = grid(tokens, BLOCK);
-                Ok(if self.half_core {
-                    g.normalize::<Half>(s, blocks, hidden, ptr(norm), high, low, cols, eps)?
-                } else {
-                    g.normalize::<Brain>(s, blocks, hidden, ptr(norm), high, low, cols, eps)?
-                })
-            })
     }
 
     fn attention(&self, layer: &Layer, tokens: usize, pos: usize) -> Res<()> {
@@ -178,7 +135,7 @@ impl Decoder {
         let (heads, kv_heads) = (c.heads as u32, c.kv_heads as u32);
         let (before, context) = (pos as u32, self.context as u32);
         let (keys, values) = (ptr(&layer.keys), ptr(&layer.values));
-        let (qkv, mixed) = (ptr(&self.wide), ptr(&self.mixed));
+        let (qkv, mixed) = (ptr(&self.work.wide), ptr(&self.work.mixed));
         let parts = if tokens == 1 {
             (pos / 32).clamp(1, MAX_PARTS)
         } else {
@@ -195,7 +152,7 @@ impl Decoder {
             shared_mem_bytes: 0,
         };
         let target = if parts > 1 { ptr(&self.pieces) } else { mixed };
-        let (high, low) = (ptr(&self.high), ptr(&self.low));
+        let (high, low) = (ptr(&self.work.high), ptr(&self.work.low));
         let weights = ptr(&self.weights);
         let place = grid(tokens * (c.heads + c.kv_heads), HEAD);
         let read = 4 * c.kv_heads * HEAD as usize * (pos + tokens.div_ceil(2)) * tokens;
@@ -212,14 +169,44 @@ impl Decoder {
                 let (keys, values) = (keys as *const u32, values as *const u32);
                 let (tokens, parts) = (tokens as u32, parts as u32);
                 Ok(if self.half_core {
-                    g.attend::<Half>(
-                        s, blocks, qkv, keys, values, target, high, low, weights, tokens, before,
-                        context, heads, kv_heads, parts,
+                    g.attend::<Half, Half, true>(
+                        s,
+                        blocks,
+                        qkv,
+                        keys,
+                        values,
+                        target,
+                        high,
+                        low,
+                        weights,
+                        tokens,
+                        before,
+                        context,
+                        heads,
+                        kv_heads,
+                        parts,
+                        (heads + 2 * kv_heads) * HEAD,
+                        1.0 / (HEAD as f32).sqrt(),
                     )?
                 } else {
-                    g.attend::<Brain>(
-                        s, blocks, qkv, keys, values, target, high, low, weights, tokens, before,
-                        context, heads, kv_heads, parts,
+                    g.attend::<Brain, Half, true>(
+                        s,
+                        blocks,
+                        qkv,
+                        keys,
+                        values,
+                        target,
+                        high,
+                        low,
+                        weights,
+                        tokens,
+                        before,
+                        context,
+                        heads,
+                        kv_heads,
+                        parts,
+                        (heads + 2 * kv_heads) * HEAD,
+                        1.0 / (HEAD as f32).sqrt(),
                     )?
                 })
             })?;
@@ -239,108 +226,6 @@ impl Decoder {
         }
         Ok(())
     }
-
-    fn layer_single(&self, layer: &Layer, pos: usize) -> Res<()> {
-        let (hidden, wide) = (ptr(&self.hidden), ptr(&self.wide));
-        self.device.gemv(Single {
-            name: "qkv",
-            weights: &layer.qkv,
-            input: hidden,
-            norm: Some(&layer.input_norm),
-            mode: NORM,
-            output: wide,
-            finish: STORE,
-        })?;
-        self.attention(layer, 1, pos)?;
-        self.device.gemv(Single {
-            name: "output",
-            weights: &layer.output,
-            input: ptr(&self.mixed),
-            norm: None,
-            mode: PLAIN,
-            output: hidden,
-            finish: ADD,
-        })?;
-        self.device.gemv(Single {
-            name: "gate_up",
-            weights: &layer.gate_up,
-            input: hidden,
-            norm: Some(&layer.ffn_norm),
-            mode: NORM,
-            output: wide,
-            finish: STORE,
-        })?;
-        self.device.gemv(Single {
-            name: "down",
-            weights: &layer.down,
-            input: wide,
-            norm: None,
-            mode: SILU,
-            output: hidden,
-            finish: ADD,
-        })
-    }
-
-    fn layer_batch(&self, layer: &Layer, tokens: usize, pos: usize) -> Res<()> {
-        let (hidden, wide) = (ptr(&self.hidden), ptr(&self.wide));
-        let input = (ptr(&self.high) as *const u16, ptr(&self.low) as *const u16);
-        let gated = (
-            ptr(&self.gated_high) as *const u16,
-            ptr(&self.gated_low) as *const u16,
-        );
-        let out = (ptr(&self.gated_high), ptr(&self.gated_low));
-        self.normalize(tokens, &layer.input_norm)?;
-        self.device.gemm(
-            tokens,
-            Batch {
-                name: "qkv",
-                weights: &layer.qkv,
-                input,
-                stride: layer.qkv.cols,
-                gated: out,
-                output: wide,
-                finish: STORE,
-            },
-        )?;
-        self.attention(layer, tokens, pos)?;
-        self.device.gemm(
-            tokens,
-            Batch {
-                name: "output",
-                weights: &layer.output,
-                input,
-                stride: layer.output.cols,
-                gated: out,
-                output: hidden,
-                finish: ADD,
-            },
-        )?;
-        self.normalize(tokens, &layer.ffn_norm)?;
-        self.device.gemm(
-            tokens,
-            Batch {
-                name: "gate_up",
-                weights: &layer.gate_up,
-                input,
-                stride: layer.gate_up.cols,
-                gated: out,
-                output: wide,
-                finish: GATE,
-            },
-        )?;
-        self.device.gemm(
-            tokens,
-            Batch {
-                name: "down",
-                weights: &layer.down,
-                input: gated,
-                stride: layer.down.cols,
-                gated: out,
-                output: hidden,
-                finish: ADD,
-            },
-        )
-    }
 }
 
 impl Model for Decoder {
@@ -349,29 +234,26 @@ impl Model for Decoder {
     }
 
     fn chunk(&self) -> usize {
-        self.chunk
+        self.chunk.0
     }
 
     fn knobs(&self) -> Vec<Knob> {
-        vec![Knob {
-            name: READ_TOKENS,
-            read: Some(3 * CHUNK),
-            values: vec![CHUNK, CHUNK / 2, CHUNK / 4, CHUNK / 8],
-            now: self.chunk,
-        }]
+        self.chunk.knobs()
     }
-
     fn turn(&mut self, knob: &str, value: usize) -> Res<()> {
-        if knob != READ_TOKENS || !(1..=CHUNK).contains(&value) {
-            return Err(format!("{knob} cannot be {value}").into());
-        }
-        self.chunk = value;
-        Ok(())
+        self.chunk.turn(knob, value)
     }
 
     fn copying(&self) -> Copying {
         let layers = self.layers.iter();
-        let all = layers.flat_map(|l| [&l.qkv, &l.output, &l.gate_up, &l.down]);
+        let all = layers.flat_map(|l| {
+            [
+                &l.block.qkv,
+                &l.block.output,
+                &l.block.gate_up,
+                &l.block.down,
+            ]
+        });
         copying_with(all.chain([&self.embed]).map(|w| w.storage))
     }
 
@@ -386,19 +268,17 @@ impl Model for Decoder {
         ids[..count].copy_from_slice(tokens);
         self.ids.copy_from_host(&self.device.stream, &ids)?;
         self.device
-            .embed(&self.embed, ptr(&self.ids), count, ptr(&self.hidden))?;
+            .embed(&self.embed, ptr(&self.ids), count, ptr(&self.work.hidden))?;
         for layer in &self.layers {
-            if count == 1 {
-                self.layer_single(layer, pos)?;
-            } else {
-                self.layer_batch(layer, count, pos)?;
-            }
+            self.work.apply(&self.device, &layer.block, count, || {
+                self.attention(layer, count, pos)
+            })?;
         }
         Ok(())
     }
 
     fn greedy_after(&mut self, count: usize) -> Res<u32> {
-        let last = unsafe { ptr(&self.hidden).add((count - 1) * self.cfg.hidden) };
+        let last = unsafe { ptr(&self.work.hidden).add((count - 1) * self.cfg.hidden) };
         self.device.greedy(&self.embed, last, Some(&self.norm))
     }
 }

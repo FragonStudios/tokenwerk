@@ -1,12 +1,22 @@
 use crate::format::SCALE_GROUP;
 use crate::threads::in_parallel;
 
+pub mod mxfp4;
+mod quantized;
+
+pub fn bf16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    (bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Storage {
     Bf16,
     F16,
     Int8,
     MxFp8,
+    MxFp4,
+    Ternary,
 }
 
 impl Storage {
@@ -14,6 +24,8 @@ impl Storage {
         match self {
             Storage::Bf16 | Storage::F16 => 1,
             Storage::Int8 | Storage::MxFp8 => 2,
+            Storage::MxFp4 => 4,
+            Storage::Ternary => 8,
         }
     }
 }
@@ -136,6 +148,26 @@ impl Matrix {
         }
         if self.storage != Storage::Bf16 {
             return Err(format!("cannot convert {:?} to {target:?}", self.storage));
+        }
+        if target == Storage::MxFp4 {
+            if self.cols == 0
+                || !self.cols.is_multiple_of(SCALE_GROUP)
+                || self
+                    .rows
+                    .checked_mul(self.cols)
+                    .and_then(|n| n.checked_mul(2))
+                    != Some(self.codes.len())
+            {
+                return Err("MXFP4 needs complete rows of 32-value blocks".into());
+            }
+            let blocks = mxfp4::encode(&self.codes)?;
+            return Ok(Matrix::from_blocks(
+                target,
+                self.rows,
+                self.cols,
+                (1, SCALE_GROUP / 2),
+                &blocks,
+            ));
         }
         let mut codes = Vec::with_capacity(self.rows * self.cols);
         let mut scales = Vec::new();

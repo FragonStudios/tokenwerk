@@ -93,8 +93,12 @@ impl Mistral5 {
         let new = d.tokens[d.done + 1..].to_vec();
         self.draft(d.done, &new, &mut d)?;
         let (last, hidden) = (new.len() - 1, self.config.hidden);
-        let next = self.guesses_of(&d, &[last as u32])?.pop();
         let row = unsafe { ptr(&d.drafted.values).add(last * hidden) };
+        let next = if self.crowd.thin.is_some() {
+            self.guesses_of(&d, &[last as u32])?.pop()
+        } else {
+            Some(d.words.best(&self.device, &self.output, row)?)
+        };
         self.device.copy(row, self.crowd.kept_row(slot), hidden)?;
         Ok(next)
     }

@@ -11,6 +11,7 @@ impl Owner {
 
 #[derive(Default)]
 pub struct Prompt {
+    pub images: Vec<crate::picture::Placed>,
     pub words: Vec<u32>,
     pub opening: usize,
     pub is_turn: bool,
@@ -53,6 +54,7 @@ struct Copy {
 }
 
 struct Memory {
+    images: Vec<(usize, [u8; 32])>,
     owner: Owner,
     words: Vec<u32>,
     open: usize,
@@ -77,21 +79,42 @@ pub struct Kept {
     pub shortest: usize,
 }
 
-fn common(one: &[u32], other: &[u32]) -> usize {
-    one.iter().zip(other).take_while(|(a, b)| a == b).count()
-}
-
 impl Memory {
-    fn found(&self, slot: usize, words: &[u32]) -> Option<Found> {
-        let most = common(&self.words, words);
-        let turn = self.copies.iter().filter(|c| c.is_turn).map(|c| c.place);
-        let turn = turn.max().unwrap_or(0);
-        let copy = self.copies.iter().rfind(|copy| copy.place <= most)?;
+    fn found(&self, slot: usize, prompt: &Prompt, limit: usize) -> Option<Found> {
+        let mut most = (limit + 1).min(prompt.words.len()).min(self.words.len());
+        let same = self
+            .images
+            .iter()
+            .zip(&prompt.images)
+            .take_while(|((at, digest), image)| {
+                *at == image.start && *digest == image.picture.digest
+            })
+            .count();
+        if let Some((at, _)) = self.images.get(same) {
+            most = most.min(*at);
+        }
+        if let Some(image) = prompt.images.get(same) {
+            most = most.min(image.start);
+        }
+        let mut matched = None;
+        let mut start = 0;
+        for copy in &self.copies {
+            let end = copy.place + 1;
+            if end > most || self.words[start..end] != prompt.words[start..end] {
+                break;
+            }
+            matched = Some(copy);
+            start = end;
+        }
+        let copy = matched?;
         Some(Found {
             slot,
             number: copy.number,
             place: copy.place,
-            goes_on: copy.place >= turn,
+            goes_on: !self
+                .copies
+                .iter()
+                .any(|c| c.is_turn && c.place > copy.place),
         })
     }
 
@@ -132,7 +155,7 @@ impl Kept {
         let owner = prompt.owner.as_ref()?;
         let own = |(slot, memory): (usize, &Option<Memory>)| {
             let memory = memory.as_ref().filter(|memory| memory.owner == *owner)?;
-            memory.found(slot, &prompt.words[..self.last(prompt.words.len())])
+            memory.found(slot, prompt, self.last(prompt.words.len()))
         };
         let all = self.memories.iter().enumerate().filter_map(own);
         all.max_by_key(|found| (found.place, is_idle(found.slot), found.goes_on))
@@ -164,6 +187,10 @@ impl Kept {
     }
 
     pub fn open(&mut self, slot: usize, prompt: &Prompt, found: Option<Found>) {
+        let Some(owner) = prompt.owner.as_ref().filter(|_| self.holding.copies > 0) else {
+            self.forget(slot);
+            return;
+        };
         let of = |found: Found| self.memories[found.slot].as_ref().map(|m| (found, m));
         let copies = found.and_then(of).map(|(found, memory)| {
             let below = memory.copies.iter().filter(|c| c.place <= found.place);
@@ -172,9 +199,23 @@ impl Kept {
         let words = prompt.words.len();
         let open = self.last(words + self.holding.rest - prompt.opening.min(words));
         let open = open.min(self.last(words));
-        self.memories[slot] = prompt.owner.clone().map(|owner| Memory {
-            owner,
-            words: prompt.words.clone(),
+        let mut saved = found
+            .filter(|f| f.slot == slot)
+            .and_then(|f| {
+                let mut saved = self.memories[slot].take()?.words;
+                saved.truncate(f.place + 1);
+                Some(saved)
+            })
+            .unwrap_or_default();
+        saved.extend_from_slice(&prompt.words[saved.len()..]);
+        self.memories[slot] = Some(Memory {
+            owner: owner.clone(),
+            images: prompt
+                .images
+                .iter()
+                .map(|i| (i.start, i.picture.digest))
+                .collect(),
+            words: saved,
             open: if open < self.shortest { 0 } else { open },
             is_turn: prompt.is_turn,
             copies: copies.unwrap_or_default(),

@@ -2,8 +2,8 @@ use super::weights::Pair;
 use super::{Device, Res, Weights, evenly, for_format, grid, ptr};
 use crate::kernels::sheets::{SHEET_ROWS, STEP};
 use crate::kernels::{
-    ADD, BEND, BLOCK, GAP, GATE, LEAN, LEAN_ADD, PLAIN, STORE, TILE_ROWS, WARP_TOKENS, WARPS,
-    dense, fast, rounded, sheets, whole,
+    ADD, BEND, BLOCK, GAP, GATE, LEAN, LEAN_ADD, MAX_COLS, NORM, PLAIN, STORE, TILE_ROWS,
+    WARP_TOKENS, WARPS, dense, fast, rounded, sheets, whole,
 };
 use crate::matrix::Storage;
 use crate::packed::{Input, Packed};
@@ -14,6 +14,9 @@ use cuda_device::tma::TmaDescriptor;
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::ptr::{null, null_mut};
+
+#[cfg(test)]
+mod tests;
 
 pub struct Single<'a> {
     pub name: &'static str,
@@ -303,20 +306,93 @@ impl Device {
     }
 
     pub fn gemv_lines(&self, p: Single, lines: *const u32, rows: usize) -> Res<()> {
+        let p = self.rotate_vector(p, 1)?;
         let norm = p.norm.map_or(null(), |norm| ptr(norm) as *const f32);
         let w = p.weights;
+        let packing = w.storage.packing() as usize;
+        if (w.cols > MAX_COLS && (w.cols % 1024 != 0 || w.cols > u32::MAX as usize / 2))
+            || (packing >= 4 && (w.cols == 0 || !w.cols.is_multiple_of(128 * packing)))
+        {
+            return Err(format!("{}: unsupported width {}", p.name, w.cols).into());
+        }
+        if p.mode == NORM && p.norm.is_none_or(|n| n.len() < w.cols) {
+            return Err(format!("{}: missing or short normalization weights", p.name).into());
+        }
         let codes = ptr(&w.plain.codes) as *const u64;
         let scales = ptr(&w.plain.scales) as *const u8;
         let blocks = grid(evenly(rows, WARPS as usize, p.name)?, BLOCK);
         let (s, g, eps) = (self.now(), &self.dense, self.eps);
         let (cols, finish) = (w.cols as u32, p.finish);
-        self.timed(p.name, w.plain.bytes() / w.rows * rows, || unsafe {
-            Ok(for_format!(w.storage, F => {
-                g.gemv::<F>(
+        macro_rules! launch {
+            ($tiled:literal) => {
+                for_format!(dense w.storage, F => g.gemv::<F, $tiled, 1>(
                     s, blocks, codes, scales, p.input, norm, p.output, cols, p.mode, finish, eps,
-                    lines,
+                    lines, 1,
+                )?)
+            };
+        }
+        self.timed(p.name, w.plain.bytes() / w.rows * rows, || unsafe {
+            Ok(if w.cols > MAX_COLS {
+                launch!(true)
+            } else {
+                launch!(false)
+            })
+        })
+    }
+
+    pub fn vectors(&self, tokens: usize, p: Single) -> Res<()> {
+        if tokens == 1 {
+            return self.gemv(p);
+        }
+        let p = self.rotate_vector(p, tokens)?;
+        let w = p.weights;
+        if tokens == 0
+            || tokens > 65535
+            || !matches!(w.storage, Storage::Bf16 | Storage::MxFp4 | Storage::Ternary)
+            || w.cols == 0
+            || !w.cols.is_multiple_of(1024)
+            || w.cols > u32::MAX as usize / 2
+            || (p.mode == NORM && p.norm.is_none_or(|n| n.len() < w.cols))
+        {
+            return Err(format!("{}: invalid vector batch", p.name).into());
+        }
+        let columns = evenly(w.rows, WARPS as usize, p.name)?;
+        let norm = p.norm.map_or(null(), |norm| ptr(norm) as *const f32);
+        macro_rules! run {
+            ($format:ty, $group:literal) => {
+                self.dense.gemv::<$format, true, $group>(
+                    self.now(),
+                    super::plane(columns, tokens.div_ceil($group), BLOCK),
+                    ptr(&w.plain.codes).cast(),
+                    ptr(&w.plain.scales),
+                    p.input,
+                    norm,
+                    p.output,
+                    w.cols as u32,
+                    p.mode,
+                    p.finish,
+                    self.eps,
+                    null(),
+                    tokens as u32,
                 )?
-            }))
+            };
+        }
+        macro_rules! groups {
+            ($format:ty) => {
+                match tokens {
+                    2 => run!($format, 2),
+                    3..=4 => run!($format, 4),
+                    _ => run!($format, 8),
+                }
+            };
+        }
+        self.timed(p.name, w.plain.bytes(), || unsafe {
+            Ok(match w.storage {
+                Storage::Ternary if tokens == 2 => run!(crate::format::Ternary, 2),
+                Storage::Ternary => run!(crate::format::Ternary, 4),
+                Storage::MxFp4 => groups!(crate::format::MxFp4),
+                _ => groups!(crate::format::Bf16),
+            })
         })
     }
 
@@ -327,24 +403,58 @@ impl Device {
     }
 
     pub fn gemm(&self, tokens: usize, p: Batch) -> Res<()> {
+        let p = self.rotate_batch(p, tokens)?;
         let (s, g, w) = (self.now(), &self.dense, p.weights);
         let codes = ptr(&w.plain.codes) as *const u8;
         let scales = ptr(&w.plain.scales) as *const u8;
         let (high, low) = (p.input.0 as *const u8, p.input.1 as *const u8);
         let (rows, cols) = (w.rows as u32, w.cols as u32);
         let (stride, count) = (p.stride as u32, tokens as u32);
-        macro_rules! launch {
-            ($columns:literal, $stages:literal, $line:literal, $run:literal, $finish:expr) => {{
+        macro_rules! product {
+            ($format:ty,$split:literal,$columns:literal, $stages:literal, $line:literal, $run:literal, $finish:expr) => {{
                 let frame = Frame::halves($columns, $stages, $line, $run, w.storage);
-                for_format!(w.storage, F => {
-                    let name = dense::gpu::gemm_ptx_name::<F, $columns, $stages, $line, $run, { $finish }>();
-                    self.widen(g.as_cuda_module(), name, self.most_shared)?;
-                    g.gemm::<F, $columns, $stages, $line, $run, { $finish }>(
-                        s, frame.tiles(w.rows, tokens)?, codes, scales, high, low, p.output,
-                        p.gated.0, p.gated.1, rows, cols, stride, count,
-                    )?
-                })
+                let name = dense::gpu::gemm_ptx_name::<
+                    $format,
+                    $columns,
+                    $stages,
+                    $line,
+                    $run,
+                    { $finish },
+                    $split,
+                >();
+                self.widen(g.as_cuda_module(), name, self.most_shared)?;
+                g.gemm::<$format, $columns, $stages, $line, $run, { $finish }, $split>(
+                    s,
+                    frame.tiles(w.rows, tokens)?,
+                    codes,
+                    scales,
+                    high,
+                    low,
+                    p.output,
+                    p.gated.0,
+                    p.gated.1,
+                    rows,
+                    cols,
+                    stride,
+                    count,
+                )?
             }};
+        }
+        macro_rules! launch {
+            ($($args:tt)*) => {{
+                if low.is_null() {
+                    product!(crate::format::Bf16,false,$($args)*)
+                } else {
+                    for_format!(dense w.storage,F=>product!(F,true,$($args)*))
+                }
+            }};
+        }
+        if low.is_null() && w.storage != Storage::Bf16 {
+            return Err("single input needs BF16".into());
+        }
+        let packing = w.storage.packing() as usize;
+        if packing >= 4 && (w.cols == 0 || !w.cols.is_multiple_of(64 * packing)) {
+            return Err(format!("{}: unsupported {:?} width {}", p.name, w.storage, w.cols).into());
         }
         let work = Work {
             bytes: w.plain.bytes(),

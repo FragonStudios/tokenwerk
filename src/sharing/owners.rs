@@ -105,6 +105,14 @@ impl Model for Careful {
         Ok(())
     }
 
+    fn place_image(&mut self, _: usize, _: &crate::picture::Placed) -> Res<()> {
+        self.fails("image")
+    }
+
+    fn pause(&mut self) -> Res<()> {
+        self.fails("pause")
+    }
+
     fn keep(&mut self, slot: usize, copy: usize, place: usize) -> Res<()> {
         self.fails("keep")?;
         assert!(place > self.slots[slot].1 && place.is_multiple_of(GRAIN));
@@ -277,6 +285,7 @@ fn careful_in_parts(slots: usize, part: usize, copies: usize) -> (Sharing, Caref
 
 fn asked(owner: &str, words: Vec<u32>, opening: usize) -> Prompt {
     Prompt {
+        images: Vec::new(),
         words,
         opening,
         is_turn: true,
@@ -358,6 +367,34 @@ fn a_context_is_forgotten_after_its_time_and_its_slot_is_clean() {
     assert!(m.slots.iter().all(|slot| slot.0 == Slot::new()));
     let (kept, _) = answer(&mut sharing, &mut m, asked("a", prompt, 3), 5);
     assert_eq!(kept, 0);
+}
+
+#[test]
+fn a_remaining_end_marker_needs_no_encoder() {
+    let (mut sharing, mut m) = careful(1);
+    let prompt = || {
+        let mut question = asked("a", text(200, 17), 0);
+        question.images.push(super::tests::image(159));
+        question
+    };
+    assert_eq!(answer(&mut sharing, &mut m, prompt(), 1).0, 0);
+    m.failing = Some("image");
+    assert_eq!(answer(&mut sharing, &mut m, prompt(), 1).0, 160);
+    assert_eq!(m.failing, Some("image"));
+}
+
+#[test]
+fn a_copy_is_only_available_after_the_drafter_finishes() {
+    let (mut sharing, mut m) = careful(1);
+    let prompt = || asked("a", text(200, 17), 0);
+    sharing.begin(&mut m, prompt()).unwrap();
+    m.failing = Some("pause");
+    let (_, news) = sharing.step(&mut m).pop().unwrap();
+    assert_eq!(news.unwrap_err().to_string(), "pause");
+    assert_eq!(sharing.begin(&mut m, prompt()).unwrap(), (0, 0));
+    assert!(sharing.step(&mut m).pop().unwrap().1.is_ok());
+    sharing.end(&mut m, 0);
+    assert_eq!(sharing.begin(&mut m, prompt()).unwrap(), (0, 160));
 }
 
 #[test]

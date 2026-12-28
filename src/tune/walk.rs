@@ -74,7 +74,11 @@ fn look(
     lowest: f32,
 ) -> Res<Seen> {
     let (&token, before) = words.words().split_last().ok_or("nothing to look at")?;
-    let repeat = words.longest().filter(|repeat| repeat.long >= COPIED);
+    let repeat = if most > 1 && !m.copying().is_off() {
+        words.longest().filter(|repeat| repeat.long >= COPIED)
+    } else {
+        None
+    };
     let mut guesses = Vec::new();
     let first = if has_drafter {
         m.guess(token, before.len())?
@@ -123,15 +127,20 @@ impl Track {
         end: u32,
         lowest: f32,
     ) -> Res<Self> {
-        let (most, has_drafter) = (m.most_guesses(prompt.len()), m.guessing().most > 0);
+        let most = m.most_guesses(prompt.len());
+        let has_drafter = most > 0 && m.guessing().most > 0;
         m.tune(if has_drafter { most } else { 0 }, Reading::Usual)?;
         let mut words = Repeats::default();
         words.set(0, prompt);
         words.set(prompt.len(), &[read(m, prompt)?]);
         let mut seen = vec![look(m, &words, has_drafter, most, lowest)?];
-        while seen.len() < places + most {
+        while seen.len() < places + most.max(1) {
             let pos = words.words().len() - 1;
-            let sent = seen.last().map_or(Vec::new(), Seen::sent);
+            let sent = if most > 1 {
+                seen.last().map_or(Vec::new(), Seen::sent)
+            } else {
+                Vec::new()
+            };
             let window = [&words.words()[pos..], &sent].concat();
             for word in m.check(&window, pos)? {
                 words.set(words.words().len(), &[word]);

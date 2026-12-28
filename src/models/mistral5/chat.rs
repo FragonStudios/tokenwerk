@@ -1,7 +1,5 @@
-use crate::server::chat::{Chat, Form, Message, Part, Piece, Reader, Role, Segment};
-use serde_json::Value;
-use serde_json::ser::Formatter;
-use std::io::{self, Write};
+use crate::server::chat::spaced;
+use crate::server::chat::{Chat, Form, Message, Part, Piece, Reader, Role, Segment, segments};
 
 const BEGIN: &str = "<s>";
 const END: &str = "</s>";
@@ -14,36 +12,6 @@ const RESULTS: (&str, &str) = ("[TOOL_RESULTS]", "[/TOOL_RESULTS]");
 const CALLS: &str = "[TOOL_CALLS]";
 const ARGS: &str = "[ARGS]";
 const EFFORTS: [&str; 4] = ["none", "low", "medium", "high"];
-
-struct Spaced;
-
-fn comma<W: ?Sized + Write>(out: &mut W, first: bool) -> io::Result<()> {
-    match first {
-        true => Ok(()),
-        false => out.write_all(b", "),
-    }
-}
-
-impl Formatter for Spaced {
-    fn begin_array_value<W: ?Sized + Write>(&mut self, out: &mut W, first: bool) -> io::Result<()> {
-        comma(out, first)
-    }
-
-    fn begin_object_key<W: ?Sized + Write>(&mut self, out: &mut W, first: bool) -> io::Result<()> {
-        comma(out, first)
-    }
-
-    fn begin_object_value<W: ?Sized + Write>(&mut self, out: &mut W) -> io::Result<()> {
-        out.write_all(b": ")
-    }
-}
-
-fn spaced(values: &[Value]) -> Result<String, String> {
-    let mut out = Vec::new();
-    let mut writer = serde_json::Serializer::with_formatter(&mut out, Spaced);
-    serde::Serialize::serialize(values, &mut writer).map_err(|e| e.to_string())?;
-    String::from_utf8(out).map_err(|e| e.to_string())
-}
 
 fn effort(chat: &Chat) -> Result<&str, String> {
     let asked = match (chat.thinking, chat.effort.as_deref()) {
@@ -115,7 +83,11 @@ impl Form for MistralForm {
             }
             match message.role {
                 Role::System => around(&mut out, SYSTEM, &message.content),
-                Role::User => around(&mut out, INST, &message.content),
+                Role::User => {
+                    out.push(Segment::Control(INST.0));
+                    out.extend(segments(message)?);
+                    out.push(Segment::Control(INST.1));
+                }
                 Role::Tool => around(&mut out, RESULTS, &message.content),
                 Role::Assistant => assistant(&mut out, message, at + 1 == chat.messages.len()),
             }
@@ -203,7 +175,7 @@ mod tests {
     use crate::server::api;
 
     fn written(body: &str) -> String {
-        let asked = api::read(body.as_bytes()).unwrap();
+        let asked = api::read(body.as_bytes(), false).unwrap();
         let segments = MistralForm.prompt(&asked.chat).unwrap();
         segments
             .iter()
@@ -248,7 +220,7 @@ mod tests {
             let chat = |more: &str| {
                 let head = format!(r#"{{"tools":[1],"reasoning_effort":"{effort}""#);
                 let body = format!(r#"{head},"messages":[{user}{more}]}}"#);
-                api::read(body.as_bytes()).unwrap().chat
+                api::read(body.as_bytes(), false).unwrap().chat
             };
             let first = MistralForm.prompt(&chat("")).unwrap();
             let kept = first.len() - MistralForm.opening(&chat(""));

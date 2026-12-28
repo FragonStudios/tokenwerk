@@ -77,7 +77,7 @@ pub fn print() -> Res<()> {
                     scales.add(r * rows * cols / 32),
                 );
                 let (none, cols, y) = (std::ptr::null(), cols as u32, out as *mut f32);
-                Ok(device.dense.gemv::<MxFp8>(
+                Ok(device.dense.gemv::<MxFp8, false, 1>(
                     s,
                     blocks(),
                     codes,
@@ -90,6 +90,7 @@ pub fn print() -> Res<()> {
                     STORE,
                     1.0,
                     std::ptr::null(),
+                    1,
                 )?)
             })?,
         );

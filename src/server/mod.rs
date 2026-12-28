@@ -7,6 +7,8 @@ mod table;
 pub mod work;
 
 #[cfg(test)]
+mod image_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::kept::Prompt;
@@ -26,6 +28,28 @@ const PATIENCE: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_millis(100);
 const MOST_WAITING: usize = 64;
 const MOST_OPEN: usize = 256;
+
+#[derive(Debug)]
+struct Reservation {
+    counter: &'static AtomicUsize,
+    amount: usize,
+}
+
+impl Reservation {
+    fn take(counter: &'static AtomicUsize, amount: usize, limit: usize) -> Option<Self> {
+        counter
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(amount).filter(|&n| n <= limit)
+            })
+            .ok()?;
+        Some(Self { counter, amount })
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.amount, Ordering::Relaxed);
+    }
+}
 const METRICS: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 pub trait Engine {
@@ -134,7 +158,7 @@ fn refuse(stream: &mut TcpStream, status: u16, message: &str) -> std::io::Result
 fn connection(mut stream: TcpStream, desk: &Desk) {
     let _ = stream.set_write_timeout(Some(PATIENCE));
     let _ = stream.set_nodelay(true);
-    let request = match http::read(&mut stream, PATIENCE) {
+    let request = match http::read(&mut stream, PATIENCE, desk.speaker.images) {
         Ok(request) => request,
         Err(http::Refusal(status, message)) => {
             let _ = refuse(&mut stream, status, message);
@@ -183,15 +207,19 @@ fn complete(stream: &mut TcpStream, desk: &Desk, request: http::Request) -> std:
         desk.counts.refused.add(1);
         refuse(stream, status, message)
     };
-    let asked = match api::read(&request.body) {
-        Ok(asked) => Arc::new(asked),
-        Err(message) => return turned_down(stream, 400, &message),
+    let asked = match api::read_for(&request.body, desk.speaker.image_format()) {
+        Ok(mut asked) => {
+            asked._body = request.reservation;
+            Arc::new(asked)
+        }
+        Err(api::ReadError(status, message)) => return turned_down(stream, status, &message),
     };
     let (mut prompt, most) = match desk.speaker.prepare(&asked, desk.context) {
         Ok(prepared) => prepared,
         Err(message) => return turned_down(stream, 400, &message),
     };
     prompt.owner = request.owner;
+    drop(request.body);
     let (events, found) = mpsc::channel();
     let gone = Arc::new(AtomicBool::new(false));
     let job = Job {

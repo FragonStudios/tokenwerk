@@ -15,6 +15,7 @@ pub struct Times {
 
 #[derive(Default)]
 pub struct Counts {
+    pub images: Number,
     pub stopped: Number,
     pub cut: Number,
     pub called: Number,
@@ -89,6 +90,12 @@ impl Counts {
             }
         };
         family(
+            "tokenwerk_images_total",
+            "counter",
+            "Images in requests started.",
+            &[("", self.images.get())],
+        );
+        family(
             "tokenwerk_requests_total",
             "counter",
             "Requests that ended, by result.",
@@ -161,6 +168,20 @@ impl Counts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn started_images_are_counted() {
+        let counts = Counts::default();
+        counts.images.add(2);
+        let text = counts.write(
+            &Fixed {
+                slots: 1,
+                memory: 0,
+            },
+            0,
+        );
+        assert!(text.contains("tokenwerk_images_total 2\n"));
+    }
 
     #[test]
     fn times_fall_into_buckets_that_add_up() {

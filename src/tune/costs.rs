@@ -56,7 +56,16 @@ fn fit(samples: &[Sample], groups: usize) -> (Vec<f64>, f64) {
 }
 
 pub fn list(values: &[f64]) -> String {
-    let values: Vec<String> = values.iter().map(|v| format!("{v:.3}")).collect();
+    let values: Vec<String> = values
+        .iter()
+        .map(|v| {
+            if *v > 0.0 && *v < 0.001 {
+                v.to_string()
+            } else {
+                format!("{v:.3}")
+            }
+        })
+        .collect();
     values.join(" ")
 }
 
@@ -106,27 +115,36 @@ impl Costs {
     }
 
     pub fn measure(m: &mut dyn Model, text: &[u32], before: usize, turns: usize) -> Res<Self> {
-        let most = m.most_guesses(before);
-        let has_drafter = m.guessing().most > 0;
+        let most = if m.guessing().most == 0 && m.copying().is_off() {
+            0
+        } else {
+            m.most_guesses(before)
+        };
+        let has_drafter = most > 0 && m.guessing().most > 0;
         m.tune(if has_drafter { most } else { 0 }, Reading::Usual)?;
         read(m, &text[..before])?;
         let sizes = most + 1;
         let (mut at, mut owed) = (before, 1);
         let (mut asked, mut nexts) = (Vec::new(), Vec::new());
         let (mut checks, mut follows) = (Vec::new(), Vec::new());
-        for round in 0..(turns + 1) * 2 * sizes {
+        let cycle = if has_drafter { 2 * sizes } else { sizes };
+        for round in 0..(turns + 1) * cycle {
             let size = round % sizes + 1;
-            let is_warm = round >= 2 * sizes;
+            let is_warm = round >= cycle;
             let is_asked = has_drafter && (round / sizes).is_multiple_of(2);
             if is_asked {
                 let t = Instant::now();
                 let first = m.guess(text[at], at)?;
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 let (word, _) = first.ok_or("the drafter gave no guess")?;
-                let t = Instant::now();
-                m.guess_on(word)?;
+                if most > 1 {
+                    let t = Instant::now();
+                    m.guess_on(word)?;
+                    if is_warm {
+                        nexts.push(t.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
                 if is_warm {
-                    nexts.push(t.elapsed().as_secs_f64() * 1e3);
                     let steps = owed - 1;
                     let group = 0;
                     asked.push(Sample { group, steps, ms });
@@ -182,6 +200,13 @@ pub mod tests {
             next: 0.8,
             follow: [0.5, 0.05],
         }
+    }
+
+    #[test]
+    fn a_short_measurement_stays_positive_on_disk() {
+        let mut costs = known();
+        costs.check[0] = 0.00004;
+        assert_eq!(Costs::parse(&costs.write()), Some(costs));
     }
 
     #[test]

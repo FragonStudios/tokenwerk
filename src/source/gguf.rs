@@ -1,12 +1,17 @@
-use super::tokenizer::BytePairs;
+mod bonsai;
+mod companions;
+#[cfg(test)]
+mod tests;
+
 use super::{Entry, Kind, Source, TensorFile, map};
 use crate::models::Recipe;
 use crate::models::qwen3::{Config, NAMES_GGUF};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use tokenizers::Tokenizer;
 
-const QWEN2_WORDS: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+type Signs = HashMap<String, Arc<[i8]>>;
 
 enum Value {
     Number(f64),
@@ -18,6 +23,8 @@ enum Value {
 pub struct Gguf {
     keys: HashMap<String, Value>,
     file: TensorFile,
+    signs: Signs,
+    vision_error: Option<String>,
 }
 
 struct Reader<'a> {
@@ -95,6 +102,15 @@ impl Reader<'_> {
 
 impl Gguf {
     pub fn open(path: &Path) -> Result<Self, String> {
+        let mut gguf = Self::read(path)?;
+        if gguf.text("general.architecture")? == "qwen35" {
+            gguf.prepare()?;
+            gguf.vision_error = companions::attach(&mut gguf, path).err();
+        }
+        Ok(gguf)
+    }
+
+    fn read(path: &Path) -> Result<Self, String> {
         let map = map(path)?;
         let mut r = Reader { data: &map, at: 0 };
         if &r.bytes::<4>()? != b"GGUF" || r.u32()? != 3 {
@@ -103,41 +119,37 @@ impl Gguf {
         let (tensor_count, key_count) = (r.u64()?, r.u64()?);
         let mut keys = HashMap::new();
         for _ in 0..key_count {
-            keys.insert(r.text()?, r.value()?);
+            let key = r.text()?;
+            if keys.insert(key, r.value()?).is_some() {
+                return Err("gguf: duplicate metadata key".into());
+            }
         }
         let mut found = Vec::new();
         for _ in 0..tensor_count {
             let name = r.text()?;
             let dims = r.u32()?;
+            if !(1..=4).contains(&dims) {
+                return Err(format!("{name}: invalid GGUF rank {dims}"));
+            }
             let mut shape = (0..dims).map(|_| r.u64()).collect::<Result<Vec<_>, _>>()?;
             shape.reverse();
             found.push((name, shape, r.u32()?, r.u64()?));
         }
-        let align = match keys.get("general.alignment") {
-            Some(Value::Number(n)) => *n as usize,
-            _ => 32,
-        };
-        let base = r.at.next_multiple_of(align);
+        let base = aligned(r.at, keys.get("general.alignment"))?;
         let mut tensors = HashMap::new();
         for (name, shape, kind, offset) in found {
-            let kind = match kind {
-                0 => Kind::F32,
-                1 => Kind::F16,
-                8 => Kind::Q8_0,
-                30 => Kind::Bf16,
-                _ => return Err(format!("{name}: GGUF type {kind} is not supported yet")),
-            };
-            let start = base + offset;
-            let bytes = start..start + kind.bytes(shape.iter().product());
-            if bytes.end > map.len() {
-                return Err(format!("{name}: past the end of the file"));
+            let entry =
+                tensor(shape, kind, offset, base, map.len()).map_err(|e| format!("{name}: {e}"))?;
+            if tensors.insert(name, entry).is_some() {
+                return Err("gguf: duplicate tensor name".into());
             }
-            tensors.insert(name, Entry { shape, kind, bytes });
         }
         Ok(Self {
             keys,
+            signs: HashMap::new(),
+            vision_error: None,
             file: TensorFile {
-                map,
+                maps: vec![map],
                 entries: tensors,
             },
         })
@@ -168,6 +180,9 @@ impl Gguf {
 impl Source for Gguf {
     fn recipe(&self) -> Result<Recipe, String> {
         let architecture = self.text("general.architecture")?;
+        if architecture == "qwen35" {
+            return self.hybrid_config().map(Recipe::Hybrid);
+        }
         if architecture != "qwen3" || self.file.entries.contains_key("output.weight") {
             return Err(format!("{architecture}: only qwen3 with tied embeddings"));
         }
@@ -190,29 +205,97 @@ impl Source for Gguf {
     }
 
     fn tokenizer(&self) -> Result<Tokenizer, String> {
-        let (model, words) = (
-            self.text("tokenizer.ggml.model")?,
-            self.text("tokenizer.ggml.pre")?,
-        );
-        if model != "gpt2" || words != "qwen2" {
-            return Err(format!("tokenizer {model}/{words} is not supported yet"));
+        companions::tokenizer(self)
+    }
+
+    fn has_vision(&self) -> bool {
+        companions::has_vision(self)
+    }
+
+    fn check_vision(&self) -> Result<(), String> {
+        if let Some(error) = &self.vision_error {
+            return Err(error.clone());
         }
-        let tokens = self.texts("tokenizer.ggml.tokens")?;
-        let kinds = match self.keys.get("tokenizer.ggml.token_type") {
-            Some(Value::Numbers(kinds)) => kinds.as_slice(),
-            _ => &[],
-        };
-        BytePairs {
-            tokens,
-            kinds,
-            merges: self.texts("tokenizer.ggml.merges")?,
-            words: QWEN2_WORDS,
-            normalize: true,
-        }
-        .build()
+        crate::models::hybrid::vision::check(self)
+    }
+
+    fn expansion(&self, images: bool) -> usize {
+        self.file()
+            .entries
+            .values()
+            .map(|e| {
+                let count = e.shape.iter().product::<usize>();
+                match e.kind {
+                    Kind::Ptq1_0 => count / 128 * 6,
+                    Kind::Q4_0 => count / 32 * 46,
+                    _ if images && e.shard != 0 => count * 2,
+                    _ => 0,
+                }
+            })
+            .sum()
+    }
+
+    fn hadamard(&self, name: &str) -> Result<Option<&[i8]>, String> {
+        Ok(self.signs.get(name).map(AsRef::as_ref))
+    }
+
+    fn native_norms(&self) -> bool {
+        self.text("general.architecture") == Ok("qwen35")
+    }
+
+    fn grouped_values(&self) -> bool {
+        self.number("prism.hadamard.gdn_v_grouped") == Ok(1.0)
     }
 
     fn file(&self) -> &TensorFile {
         &self.file
     }
+}
+
+fn aligned(at: usize, value: Option<&Value>) -> Result<usize, String> {
+    let align = match value {
+        Some(Value::Number(n)) if n.fract() == 0. && (*n as usize).is_power_of_two() => *n as usize,
+        None => 32,
+        _ => return Err("invalid GGUF alignment".into()),
+    };
+    at.checked_next_multiple_of(align)
+        .ok_or_else(|| "GGUF alignment overflow".into())
+}
+
+fn tensor(
+    shape: Vec<usize>,
+    code: u32,
+    offset: usize,
+    base: usize,
+    end: usize,
+) -> Result<Entry, String> {
+    let (kind, block) = match code {
+        0 => (Kind::F32, 1),
+        1 => (Kind::F16, 1),
+        2 => (Kind::Q4_0, 32),
+        8 => (Kind::Q8_0, 32),
+        30 => (Kind::Bf16, 1),
+        143 => (Kind::Ptq1_0, 128),
+        _ => return Err(format!("GGUF type {code} is not supported yet")),
+    };
+    if shape.contains(&0) || shape.last().is_none_or(|n| !n.is_multiple_of(block)) {
+        return Err(format!("invalid GGUF shape {shape:?} for {kind:?}"));
+    }
+    let count = shape
+        .iter()
+        .copied()
+        .try_fold(1usize, usize::checked_mul)
+        .ok_or("GGUF shape overflow")?;
+    let start = base.checked_add(offset).ok_or("GGUF offset overflow")?;
+    let stop = (count / block)
+        .checked_mul(kind.bytes(block))
+        .and_then(|len| start.checked_add(len))
+        .filter(|&stop| stop <= end)
+        .ok_or("past the end of the file")?;
+    Ok(Entry {
+        shard: 0,
+        shape,
+        kind,
+        bytes: start..stop,
+    })
 }

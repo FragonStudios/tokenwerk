@@ -1,5 +1,6 @@
 mod basalt;
 mod gguf;
+pub mod mxfp4;
 mod safetensors;
 mod tokenizer;
 
@@ -10,6 +11,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+pub use tokenizer::encode;
 use tokenizers::Tokenizer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,8 +19,11 @@ pub enum Kind {
     F32,
     F16,
     Bf16,
+    Ptq1_0,
+    Q4_0,
     Q8_0,
     MxFp8,
+    MxFp4,
 }
 
 impl Kind {
@@ -26,8 +31,11 @@ impl Kind {
         match self {
             Kind::F32 => values * 4,
             Kind::F16 | Kind::Bf16 => values * 2,
+            Kind::Ptq1_0 => values / 128 * 28,
+            Kind::Q4_0 => values / 32 * 18,
             Kind::Q8_0 => values / 32 * 34,
             Kind::MxFp8 => values / 128 * 132,
+            Kind::MxFp4 => values / 32 * 17,
         }
     }
 }
@@ -39,19 +47,23 @@ pub struct Tensor<'a> {
 }
 
 struct Entry {
+    shard: usize,
     shape: Vec<usize>,
     kind: Kind,
     bytes: Range<usize>,
 }
 
 pub struct TensorFile {
-    map: memmap2::Mmap,
+    maps: Vec<memmap2::Mmap>,
     entries: HashMap<String, Entry>,
 }
 
 impl TensorFile {
     pub fn check_sum(&self) -> u64 {
-        sums::sample(&self.map)
+        let first = sums::sample(&self.maps[0]);
+        self.maps[1..].iter().fold(first, |sum, map| {
+            sums::add(sum, &sums::sample(map).to_le_bytes())
+        })
     }
 
     fn tensor(&self, name: &str) -> Result<Tensor<'_>, String> {
@@ -62,7 +74,7 @@ impl TensorFile {
         Ok(Tensor {
             shape: &t.shape,
             kind: t.kind,
-            bytes: &self.map[t.bytes.clone()],
+            bytes: &self.maps[t.shard][t.bytes.clone()],
         })
     }
 }
@@ -97,6 +109,24 @@ impl PackedExperts {
 }
 
 pub trait Source {
+    fn hadamard(&self, _: &str) -> Result<Option<&[i8]>, String> {
+        Ok(None)
+    }
+    fn native_norms(&self) -> bool {
+        false
+    }
+    fn grouped_values(&self) -> bool {
+        false
+    }
+    fn expansion(&self, _: bool) -> usize {
+        0
+    }
+    fn has_vision(&self) -> bool {
+        false
+    }
+    fn check_vision(&self) -> Result<(), String> {
+        Err("no vision encoder in this model".into())
+    }
     fn recipe(&self) -> Result<Recipe, String>;
     fn tokenizer(&self) -> Result<Tokenizer, String>;
     fn file(&self) -> &TensorFile;
@@ -108,7 +138,23 @@ pub trait Source {
     fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<Matrix, String> {
         let t = self.shaped(name, &[rows, cols])?;
         let storage = match t.kind {
+            Kind::Ptq1_0 => return Matrix::ternary(rows, cols, t.bytes),
+            Kind::Q4_0 => return Matrix::q4(rows, cols, t.bytes),
             Kind::Bf16 => Storage::Bf16,
+            Kind::MxFp4 => {
+                if !cols.is_multiple_of(32)
+                    || t.bytes.chunks_exact(17).any(|b| !(1..=252).contains(&b[0]))
+                {
+                    return Err(format!("{name}: invalid MXFP4 block or exponent"));
+                }
+                return Ok(Matrix::from_blocks(
+                    Storage::MxFp4,
+                    rows,
+                    cols,
+                    (1, 16),
+                    t.bytes,
+                ));
+            }
             Kind::F16 => Storage::F16,
             Kind::Q8_0 => {
                 return Ok(Matrix::from_blocks(
@@ -128,7 +174,22 @@ pub trait Source {
                     t.bytes,
                 ));
             }
-            Kind::F32 => return Err(format!("{name}: a matrix in F32 is not supported")),
+            Kind::F32 => {
+                return Ok(Matrix {
+                    storage: Storage::Bf16,
+                    rows,
+                    cols,
+                    codes: t
+                        .bytes
+                        .chunks_exact(4)
+                        .flat_map(|p| {
+                            crate::matrix::bf16(f32::from_le_bytes(p.try_into().unwrap()))
+                                .to_le_bytes()
+                        })
+                        .collect(),
+                    scales: Vec::new(),
+                });
+            }
         };
         Ok(Matrix {
             storage,
@@ -160,7 +221,7 @@ pub trait Source {
                 .collect(),
             Kind::Bf16 => halves().map(|h| f32::from_bits((h as u32) << 16)).collect(),
             Kind::F16 => halves().map(|h| f16::from_bits(h) as f32).collect(),
-            Kind::Q8_0 | Kind::MxFp8 => {
+            Kind::Q8_0 | Kind::MxFp8 | Kind::MxFp4 | Kind::Q4_0 | Kind::Ptq1_0 => {
                 return Err(format!("{name}: a vector in {:?} is not supported", t.kind));
             }
         })

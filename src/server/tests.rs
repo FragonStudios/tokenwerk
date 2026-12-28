@@ -1,7 +1,8 @@
-use super::chat::{Chat, Form, Part, Piece, Reader, Segment, Stops};
+use super::chat::{Chat, Form, Part, Piece, Reader, Segment, Stops, segments};
 use super::work::Speaker;
 use super::{Engine, api, http, serve};
 use crate::kept::{Owner, Prompt};
+use serde_json::json;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -11,6 +12,7 @@ use tokenizers::models::bpe::BPE;
 use tokenizers::{AddedToken, Tokenizer};
 
 mod owners;
+mod qwen;
 
 const END: u32 = 256;
 const CALL: u32 = 257;
@@ -26,7 +28,7 @@ fn letter(byte: u8) -> char {
     }
 }
 
-fn tokenizer() -> Tokenizer {
+pub(super) fn tokenizer() -> Tokenizer {
     let vocab = (0..=255u8).map(|b| (letter(b).to_string(), u32::from(b)));
     let bpe = BPE::builder().vocab_and_merges(vocab.collect::<ahash::AHashMap<_, _>>(), Vec::new());
     let mut tok = Tokenizer::new(bpe.build().unwrap());
@@ -60,8 +62,11 @@ impl Form for Plain {
     }
 
     fn prompt(&self, chat: &Chat) -> Result<Vec<Segment>, String> {
-        let texts = chat.messages.iter().map(|m| m.content.clone());
-        Ok(texts.map(Segment::Text).collect())
+        let mut out = Vec::new();
+        for message in &chat.messages {
+            out.extend(segments(message)?);
+        }
+        Ok(out)
     }
 
     fn reader(&self, _: &Chat) -> Box<dyn Reader> {
@@ -182,11 +187,7 @@ fn start_with(slots: usize) -> (SocketAddr, Arc<Mutex<Log>>) {
         texts: Vec::new(),
     };
     std::thread::spawn(move || {
-        let speaker = Speaker {
-            tokenizer: tokenizer(),
-            form: Box::new(Plain),
-            last: END,
-        };
+        let speaker = Speaker::new(false, tokenizer(), Box::new(Plain), vec![END]).unwrap();
         serve(listener, "llm".into(), speaker, &mut engine);
     });
     (address, log)
@@ -327,7 +328,7 @@ fn a_request_is_read_with_its_limits() {
         let mut client = TcpStream::connect(address).unwrap();
         client.write_all(sent).unwrap();
         let mut server = listener.accept().unwrap().0;
-        http::read(&mut server, Duration::from_millis(200))
+        http::read(&mut server, Duration::from_millis(200), false)
     };
     let found = read(b"POST /a?b=1 HTTP/1.1\r\ncontent-length: 2\r\n\r\nhi").unwrap();
     assert_eq!((found.method.as_str(), found.path.as_str()), ("POST", "/a"));
@@ -349,11 +350,24 @@ fn a_request_is_read_with_its_limits() {
 #[test]
 fn a_request_in_parts_of_text_is_understood() {
     let body = br#"{"messages":[{"role":"developer","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}],"max_completion_tokens":5,"chat_template_kwargs":{"reasoning_effort":"high"},"stop":"x"}"#;
-    let asked = api::read(body).unwrap();
+    let asked = api::read(body, false).unwrap();
     assert_eq!(asked.chat.messages[0].content, "ab");
     assert_eq!(asked.chat.effort.as_deref(), Some("high"));
     assert_eq!((asked.most, asked.stops), (Some(5), vec!["x".to_string()]));
-    assert!(api::read(br#"{"messages":[]}"#).is_err());
+    assert!(api::read(br#"{"messages":[]}"#, false).is_err());
+}
+
+#[test]
+fn internet_image_urls_get_a_bad_request() {
+    let (address, _) = start();
+    for url in [
+        "https://example.com/image.png",
+        "http://example.com/image.png",
+    ] {
+        let body = json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":url}}]}]}).to_string();
+        let response = answer(post(address, &body));
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    }
 }
 
 #[test]

@@ -11,6 +11,7 @@ mod rows;
 mod slots;
 mod sorted;
 mod sparse;
+pub mod vision;
 
 pub use self::config::Config;
 
@@ -78,6 +79,7 @@ struct Gpu {
 }
 
 pub struct Mistral5 {
+    vision: Option<Box<vision::Images>>,
     config: Config,
     context: usize,
     space: Space,
@@ -118,10 +120,7 @@ pub struct Mistral5 {
 
 impl Mistral5 {
     fn upload_ids(&self, ids: &[u32]) -> Res<()> {
-        let mut all = ids.to_vec();
-        all.resize(self.space.tokens, 0);
-        let mut there = self.ids.borrow_mut();
-        Ok(there.copy_from_host(&self.device.stream, &all)?)
+        self.device.put_ids(&mut self.ids.borrow_mut(), ids)
     }
 
     fn run(&self, tokens: usize, pos: usize) -> Res<()> {
@@ -129,6 +128,17 @@ impl Mistral5 {
         let ids = ptr(&self.ids.borrow());
         self.device
             .embed(&self.embed, ids, tokens, ptr(&self.update))?;
+        if let Some(images) = &self.vision
+            && self.crowd.alone.is_some()
+        {
+            images.insert(
+                &self.device,
+                self.crowd.agent.get(),
+                &self.update,
+                pos,
+                tokens,
+            )?;
+        }
         let into_x = |shares, norm, keep, needs| Target {
             shares,
             norm,
@@ -352,6 +362,25 @@ impl Model for Mistral5 {
         self.crowd.agents.len()
     }
 
+    fn enable_images(&mut self, source: &dyn crate::source::Source) -> Res<()> {
+        if self.config.hidden != vision::TEXT {
+            return Err("image adapter width does not match the text model".into());
+        }
+        self.vision = Some(Box::new(vision::Images::load(
+            &self.device,
+            source,
+            self.slots(),
+        )?));
+        Ok(())
+    }
+
+    fn place_image(&mut self, slot: usize, image: &crate::picture::Placed) -> Res<()> {
+        self.vision
+            .as_mut()
+            .ok_or("images disabled")?
+            .place(&self.device, slot, image)
+    }
+
     fn begin(&mut self, slot: usize) -> Res<()> {
         self.clear(slot)
     }
@@ -384,7 +413,11 @@ impl Model for Mistral5 {
     }
 
     fn pause(&mut self) -> Res<()> {
+        let slot = self.crowd.alone;
         self.park();
+        if let Some(why) = slot.and_then(|slot| self.crowd.unfit(slot, self.context)) {
+            return Err(why.into());
+        }
         Ok(self.device.stream.synchronize()?)
     }
 
@@ -393,6 +426,9 @@ impl Model for Mistral5 {
     }
 
     fn end(&mut self, slot: usize) {
+        if let Some(v) = &mut self.vision {
+            v.clear(slot);
+        }
         if let Err(why) = self.close(slot) {
             eprintln!("slot {slot} was not cleared: {why}");
         }
@@ -420,6 +456,9 @@ impl Model for Mistral5 {
     }
 
     fn wipe(&mut self, slot: usize) -> Res<()> {
+        if let Some(v) = &mut self.vision {
+            v.clear(slot);
+        }
         self.empty(slot)
     }
 

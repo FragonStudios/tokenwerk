@@ -11,6 +11,24 @@ const UNREADABLE: u32 = 90_001;
 const PANIC: u32 = 90_002;
 const NO_LOGIT: u32 = 90_003;
 
+#[test]
+fn only_reachable_batch_sizes_can_enable_the_drafter() {
+    let mut rules = Rules {
+        alone: Writing::PLAIN,
+        together: vec![Writing::PLAIN; 4],
+        reading: Reading::Usual,
+        part: PART,
+        pause: PAUSE,
+    };
+    rules.together[0].guessing.most = 3;
+    rules.together[2].guessing.most = 1;
+    assert_eq!(rules.drafts(1), 0);
+    assert_eq!(rules.drafts(2), 0);
+    assert_eq!(rules.drafts(4), 1);
+    rules.alone.guessing.most = 2;
+    assert_eq!(rules.drafts(4), 2);
+}
+
 #[derive(Default)]
 struct Crowded {
     slots: Vec<Vec<u32>>,
@@ -49,6 +67,12 @@ impl Model for Crowded {
 
     fn slots(&self) -> usize {
         self.slots.len()
+    }
+
+    fn place_image(&mut self, slot: usize, image: &crate::picture::Placed) -> Res<()> {
+        self.work.push(('i', vec![slot], image.start));
+        self.pass(9.0);
+        Ok(())
     }
 
     fn begin(&mut self, slot: usize) -> Res<()> {
@@ -321,6 +345,8 @@ fn a_short_rest_is_read_with_the_part_before_it() {
     assert_eq!(size_of_part(7, 2048, 16_384, 48), 7);
     assert_eq!(size_of_part(16_389, 16_384, 16_384, 48), 16_336);
     assert_eq!(size_of_part(16_432, 16_384, 16_384, 48), 16_384);
+    assert_eq!(size_of_part(129, 128, 128, 128), 128);
+    assert_eq!(size_of_part(1, 128, 128, 128), 1);
 }
 
 #[test]
@@ -351,6 +377,66 @@ fn texts_that_write_together_copy_only_from_themselves() {
     assert!(copied(2) > 10 && copied(3) > 10);
     let beats = m.work.iter().filter(|w| w.0 == 'b').count();
     assert!(beats < 150, "{beats}");
+}
+
+pub(super) fn image(start: usize) -> crate::picture::Placed {
+    crate::picture::Placed {
+        start,
+        picture: crate::picture::Picture {
+            plan: crate::picture::plan(28, 28).unwrap(),
+            digest: [0; 32],
+            values: Vec::new(),
+        }
+        .into(),
+    }
+}
+
+#[test]
+fn a_writer_gets_a_turn_between_two_image_encodings() {
+    let (mut sharing, mut m) = crowded(2);
+    sharing.rules.pause = 100.0;
+    sharing
+        .begin(
+            &mut m,
+            Prompt {
+                words: vec![5; 32],
+                ..Prompt::default()
+            },
+        )
+        .unwrap();
+    sharing.step(&mut m);
+    sharing
+        .begin(
+            &mut m,
+            Prompt {
+                words: vec![9; 40],
+                images: vec![image(3), image(6)],
+                ..Prompt::default()
+            },
+        )
+        .unwrap();
+    for _ in 0..3 {
+        sharing.step(&mut m);
+    }
+    assert_eq!(m.work.iter().map(|w| w.0).collect::<String>(), "riai");
+}
+
+#[test]
+fn images_are_prepared_in_separate_steps_including_the_next_draft_token() {
+    let (mut sharing, mut m) = crowded(2);
+    let prompt = Prompt {
+        words: vec![5; 400],
+        images: vec![image(16), image(256), image(300)],
+        ..Prompt::default()
+    };
+    sharing.begin(&mut m, prompt).unwrap();
+    assert!(m.work.is_empty());
+    for (what, n) in [('i', 16), ('i', 256), ('r', 256), ('i', 300), ('r', 144)] {
+        let (_, new) = sharing.step(&mut m).pop().unwrap();
+        assert_eq!(new.unwrap().len(), usize::from(n == 144));
+        assert_eq!(m.work, [(what, vec![0], n)]);
+        m.work.clear();
+    }
 }
 
 #[test]

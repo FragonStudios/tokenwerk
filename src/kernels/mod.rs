@@ -9,12 +9,15 @@ pub mod dense;
 pub mod expert_up;
 pub mod experts;
 pub mod fast;
+pub mod gated_attention;
 pub mod gather;
 pub mod limits;
 pub mod outline;
 pub mod packed;
 pub mod pairs;
 pub mod recall;
+pub mod recurrent;
+pub mod rotate;
 pub mod rounded;
 pub mod search;
 pub mod sheets;
@@ -23,6 +26,7 @@ pub mod streams;
 pub mod thin;
 pub mod tiles;
 pub mod unpack;
+pub mod vision;
 pub mod whole;
 
 use crate::format::{Format, MxFp8, SCALE_GROUP, code_e4m3, power_scale};
@@ -280,6 +284,20 @@ pub unsafe fn rms_scale(x: *const f32, n: u32, eps: f32, sums: *mut f32) -> f32 
     }
 }
 
+#[inline(always)]
+pub unsafe fn input(x: *const f32, norm: *const f32, i: u32, n: u32, mode: u32, scale: f32) -> f32 {
+    unsafe {
+        let v = x.add(i as usize).read();
+        if mode == NORM {
+            v * scale * norm.add(i as usize).read()
+        } else if mode == SILU {
+            v / (1.0 + (-v).exp()) * x.add((i + n) as usize).read()
+        } else {
+            v
+        }
+    }
+}
+
 pub const ROW_WORDS: usize = 4;
 
 #[inline(always)]
@@ -353,6 +371,7 @@ pub unsafe fn dot<F: Format>(word: u64, x: *const f32, scale: f32, sum: f32) -> 
         )*};
     }
     add!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+    add!(16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
     if F::SCALED { sum + part * scale } else { part }
 }
 

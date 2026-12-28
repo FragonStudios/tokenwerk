@@ -4,6 +4,7 @@ use super::{Beat, Mistral5, WINDOW};
 use crate::device::{Device, Res, ptr};
 use crate::kernels::search::SEARCHED;
 use crate::kernels::{ADD, ROUND, ROW_WORDS, TOP, delta};
+use crate::models::accepted;
 use crate::rounds::{Guessing, Offer, ROWS_TOGETHER, share_out};
 use crate::setting::Reading;
 use crate::thin::Thin;
@@ -204,7 +205,7 @@ impl Mistral5 {
             ..Parts::single(from)
         };
         self.mix(tokens, states, &self.crowd.ones, &d.state_norm, &d.entered)?;
-        self.embed_drafts(tokens, ptr(&self.ids.borrow()), &d)?;
+        self.embed_drafts(tokens, ptr(&self.ids.borrow()), &d, None)?;
         self.linear(tokens, "enter", &d.enter[1], &d.entered, ptr(&d.base), ADD)?;
         self.draft_on(tokens, 0, &d)
     }
@@ -437,16 +438,6 @@ fn copied(offer: &Offer, next: Option<u32>, most: usize) -> Vec<(u32, f32)> {
             words.zip(offer.chances(most)).collect()
         }
         false => Vec::new(),
-    }
-}
-
-fn accepted(window: &[(u32, f32)], found: &[u32], vocab: usize) -> Res<Vec<u32>> {
-    let guesses = window.iter().zip(found);
-    let right = guesses.take_while(|(guess, own)| guess.0 == **own).count();
-    let new = &found[..right + 1];
-    match new.iter().any(|&id| id as usize >= vocab) {
-        true => Err("no finite logit".into()),
-        false => Ok(new.to_vec()),
     }
 }
 

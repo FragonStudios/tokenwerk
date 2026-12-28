@@ -1,7 +1,7 @@
 use super::compare::{Judged, measure_both_together, speed_of};
 use super::crowd::{self, Shared, gain_of_all};
 use super::file::Tuned;
-use super::search::{Found, drive};
+use super::search::drive;
 use super::walk::Walk;
 use super::{Job, Steps, apply, read_file, texts};
 use crate::models::Model;
@@ -48,6 +48,34 @@ fn enough(totals: &[(usize, f64)]) -> usize {
     good.next().map_or(1, |total| total.0)
 }
 
+fn confirmed(
+    points: &mut [Point],
+    walks: &[&Walk],
+    alone: f64,
+    mut judge: impl FnMut(&Point) -> Res<Writing>,
+) -> Res<usize> {
+    let mut seen = vec![false; points.len()];
+    loop {
+        let totals =
+            std::iter::once((1, alone)).chain(points.iter().map(|p| (p.costs.agents, p.total)));
+        let count = enough(&totals.collect::<Vec<_>>());
+        let Some(i) = points.iter().position(|p| p.costs.agents == count) else {
+            return Ok(count);
+        };
+        if seen[i] {
+            return Ok(count);
+        }
+        seen[i] = true;
+        let point = &mut points[i];
+        let rule = judge(point)?;
+        if point.rule == rule {
+            return Ok(count);
+        }
+        point.rule = rule;
+        point.total = point.costs.total(walks, &rule);
+    }
+}
+
 fn calculated(
     points: &[Point],
     walks: &[&Walk],
@@ -76,22 +104,20 @@ fn calculated(
 }
 
 impl Steps<'_> {
-    fn choose(
-        &self,
-        m: &mut dyn Model,
-        walks: &[Walk],
-        count: usize,
-    ) -> Res<(Shared, Found<Writing>)> {
+    fn choose(&self, m: &mut dyn Model, walks: &[Walk], count: usize) -> Res<(Shared, Writing)> {
         let prompt = |i: usize| self.texts[i % self.texts.len()].ids.clone();
         let costs = Shared::measure(m, &(0..count).map(prompt).collect::<Vec<_>>())?;
         self.say(&costs.write());
+        if m.shipped_together(count) == Writing::PLAIN {
+            return Ok((costs, Writing::PLAIN));
+        }
         let used = self.texts.iter().filter(|t| !t.is_kept_back).count();
         let own = crowd::best(&walks[..used], &costs, &m.shipped_together(count).copying);
         self.say(&format!(
             "{count} agents write {}, calculated {:.3} times no guesses, {:.3} on texts not used for choosing",
             own.rule, own.gain, own.unseen
         ));
-        Ok((costs, own))
+        Ok((costs, own.rule))
     }
 
     fn judge(
@@ -105,6 +131,9 @@ impl Steps<'_> {
         let used = self.texts.iter().filter(|t| !t.is_kept_back).count();
         let of = || (used..used + count).map(|i| i % walks.len());
         let rules = [m.shipped_together(count), own];
+        if rules[0] == own {
+            return Ok(own);
+        }
         let prompts: Vec<_> = of().map(|i| self.texts[i].ids.clone()).collect();
         let own_walks: Vec<&Walk> = of().map(|i| &walks[i]).collect();
         let judged = Judged {
@@ -126,7 +155,7 @@ impl Steps<'_> {
 
     fn point(&mut self, m: &mut dyn Model, walks: &[Walk], count: usize) -> Res<Point> {
         let (costs, own) = self.choose(m, walks, count)?;
-        let rules = [m.shipped_together(count), own.rule];
+        let rules = [m.shipped_together(count), own];
         let [shipped, gain] = rules.map(|rule| gain_of_all(walks, &costs, &rule));
         let is_better = gain - shipped > UNCHECKED.ln();
         let rule = rules[usize::from(is_better)];
@@ -134,7 +163,7 @@ impl Steps<'_> {
         Ok(Point {
             total: costs.total(&walks.iter().collect::<Vec<_>>(), &rule),
             costs,
-            own: own.rule,
+            own,
             rule,
         })
     }
@@ -144,12 +173,19 @@ impl Steps<'_> {
         if most < 2 {
             return Ok(());
         }
-        apply(m, Some(&self.tuned))?;
-        let tracks = self.walk(m)?;
-        let walks = self.behind(&tracks, 0, m.shipped_together(2).copying.most);
+        let alone = apply(m, Some(&self.tuned))?.now;
+        let walks = if alone == Writing::PLAIN
+            && (2..=most).all(|n| m.shipped_together(n) == Writing::PLAIN)
+        {
+            Vec::new()
+        } else {
+            self.behind(&self.walk(m)?, 0, m.shipped_together(2).copying.most)
+        };
         let all: Vec<&Walk> = walks.iter().collect();
-        let alone = self.tuned.writing.unwrap_or(Writing::PLAIN);
         let alone = self.tuned.costs.first().map_or(0.0, |costs| {
+            if alone == Writing::PLAIN {
+                return 1e3 / costs.round(0, 0);
+            }
             let sums = walks.iter().map(|walk| drive(walk, &alone, costs));
             speed_of(&sums.collect::<Vec<_>>())
         });
@@ -177,12 +213,12 @@ impl Steps<'_> {
                 points.insert(at, point);
             }
         }
-        let measured = measured(&points);
-        let together = enough(&measured);
-        if let Some(point) = points.iter().find(|p| p.costs.agents == together) {
+        let together = confirmed(&mut points, &all, alone, |point| {
             let rule = self.judge(m, &walks, &point.costs, point.own)?;
-            self.set_rule(together, rule)?;
-        }
+            self.set_rule(point.costs.agents, rule)?;
+            Ok(rule)
+        })?;
+        let measured = measured(&points);
         self.tuned.together = Some(together);
         self.say("requests at once | all together | each | memory");
         for (count, total) in measured {
@@ -202,7 +238,7 @@ impl Steps<'_> {
 
 pub fn run_together(m: &mut dyn Model, job: &Job, agents: &[usize]) -> Res<Tuned> {
     let alone = read_file(&job.path, &job.origin)?.filter(|tuned| tuned.is_done);
-    let texts = texts(job.encode)?;
+    let texts = texts(job.encode, job.context)?;
     let mut steps = Steps {
         long: Vec::new(),
         shipped: Vec::new(),
@@ -212,15 +248,21 @@ pub fn run_together(m: &mut dyn Model, job: &Job, agents: &[usize]) -> Res<Tuned
         start: Instant::now(),
     };
     apply(m, Some(&steps.tuned))?;
-    let walks = steps.walk(m)?;
-    let walks = steps.behind(&walks, 0, m.shipped_together(2).copying.most);
+    let walks = if agents
+        .iter()
+        .any(|&n| n > 1 && m.shipped_together(n) != Writing::PLAIN)
+    {
+        steps.behind(&steps.walk(m)?, 0, m.shipped_together(2).copying.most)
+    } else {
+        Vec::new()
+    };
     for &count in agents.iter().filter(|&&count| count > 1) {
         let shipped = m.shipped_together(count);
         let rule = match shipped == Writing::PLAIN {
             true => shipped,
             false => {
                 let (costs, own) = steps.choose(m, &walks, count)?;
-                steps.judge(m, &walks, &costs, own.rule)?
+                steps.judge(m, &walks, &costs, own)?
             }
         };
         steps.set_rule(count, rule)?;
@@ -272,6 +314,40 @@ mod tests {
         assert_eq!(enough(&[(1, 100.0), (2, 250.0), (3, 254.0)]), 2);
         assert_eq!(enough(&[(1, 100.0), (2, 90.0), (3, 80.0)]), 1);
         assert_eq!(enough(&[(1, 0.0)]), 1);
+    }
+
+    #[test]
+    fn a_slower_final_rule_changes_the_stored_concurrency() {
+        let point = |agents, total| Point {
+            costs: Shared {
+                agents,
+                most: 1,
+                plain: 100.0,
+                rows: Vec::new(),
+                accepted: 0.0,
+                step: [0.0; 2],
+            },
+            rule: Writing {
+                guessing: crate::rounds::Guessing {
+                    most: 1,
+                    keep: 0.0,
+                    go_on: 1.0,
+                },
+                ..Writing::PLAIN
+            },
+            own: Writing::PLAIN,
+            total,
+        };
+        let mut points = [point(2, 80.0), point(4, 70.0)];
+        let mut tested = Vec::new();
+        let n = confirmed(&mut points, &[], 30.0, |p| {
+            tested.push(p.costs.agents);
+            Ok(p.own)
+        })
+        .unwrap();
+        assert_eq!(tested, [2, 4]);
+        assert_eq!(n, 4);
+        assert_eq!([points[0].total, points[1].total], [20.0, 40.0]);
     }
 
     #[test]

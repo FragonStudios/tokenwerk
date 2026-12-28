@@ -22,6 +22,7 @@ fn sit<'a>(
     counts.waited.add(job.came.elapsed());
     let (prompt, events) = (std::mem::take(&mut job.prompt), job.events.clone());
     let words = prompt.words.len();
+    let images = prompt.images.len();
     let begun = catch_unwind(AssertUnwindSafe(|| {
         let answer = speaker.answer(job);
         let (slot, kept) = engine.begin(prompt)?;
@@ -31,6 +32,9 @@ fn sit<'a>(
     let (event, seat) = match begun.unwrap_or(Err(BROKEN.into())) {
         Ok((seat, kept)) => {
             counts.reused.add(kept);
+            if images > 0 {
+                counts.images.add(images);
+            }
             (Event::Start(words, kept), Some(seat))
         }
         Err(why) => {

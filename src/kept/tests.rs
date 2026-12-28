@@ -14,6 +14,36 @@ fn prompt(words: usize, owner: &str) -> Prompt {
     }
 }
 
+#[test]
+fn same_text_and_image_size_do_not_reuse_another_picture() {
+    let mut kept = Kept::new(1, HOLDING, 60.0);
+    for (len, start) in [(512, 32), (289, 256)] {
+        let mut asked = prompt(len, "a");
+        let image = |byte| crate::picture::Placed {
+            start,
+            picture: crate::picture::Picture {
+                plan: crate::picture::plan(56, 28).unwrap(),
+                digest: [byte; 32],
+                values: vec![],
+            }
+            .into(),
+        };
+        asked.images.push(image(1));
+        kept.open(0, &asked, None);
+        let copy = kept.wants(0, 0, len).unwrap();
+        kept.took(0, copy);
+        assert!(kept.close(0, 0.));
+        assert_eq!(kept.find(&asked, |_| true).unwrap().place, copy.1);
+        asked.words[copy.1] += 1;
+        assert!(kept.find(&asked, |_| true).is_none());
+        asked.words[copy.1] -= 1;
+        asked.images[0] = image(2);
+        assert!(kept.find(&asked, |_| true).is_none());
+        asked.images.clear();
+        assert!(kept.find(&asked, |_| true).is_none());
+    }
+}
+
 fn places(kept: &Kept, slot: usize) -> Vec<usize> {
     let memory = kept.memories[slot].as_ref().unwrap();
     memory.copies.iter().map(|copy| copy.place).collect()
@@ -81,4 +111,59 @@ fn short_texts_and_texts_of_nobody_are_not_kept() {
         assert_eq!(kept.wants(0, 0, asked.words.len()), None);
         assert!(!kept.close(0, 0.0) && !kept.holds(0));
     }
+}
+
+#[test]
+fn every_checkpoint_requires_the_whole_prefix_and_one_more_word() {
+    let mut kept = Kept::new(1, HOLDING, 60.0);
+    kept.apart = 256;
+    let mut asked = prompt(1060, "a");
+    kept.open(0, &asked, None);
+    let ends = [256, 512, 768, 1024];
+    for end in ends {
+        let copy = kept.wants(0, end - 256, end).unwrap();
+        kept.took(0, copy);
+    }
+    assert!(kept.close(0, 0.0));
+    for at in 0..asked.words.len() {
+        asked.words[at] ^= 1;
+        let found = kept.find(&asked, |_| true);
+        let expected = ends.into_iter().rfind(|&end| end < at);
+        assert_eq!(found.map(|f| f.place), expected, "at {at}");
+        asked.words[at] ^= 1;
+    }
+    for owner in [b"A".as_slice(), b"a ", b""] {
+        asked.owner = Owner::new(owner);
+        assert!(kept.find(&asked, |_| true).is_none());
+    }
+}
+
+#[test]
+fn reopening_a_slot_keeps_the_buffer_but_replaces_the_changed_suffix() {
+    let mut kept = Kept::new(1, HOLDING, 60.0);
+    let mut asked = prompt(524_288, "a");
+    kept.open(0, &asked, None);
+    let buffer = kept.memories[0].as_ref().unwrap().words.as_ptr();
+    for end in [16_384, 524_288] {
+        let copy = kept.wants(0, end - 128, end).unwrap();
+        kept.took(0, copy);
+    }
+    assert!(kept.close(0, 0.0));
+    asked.words[16_385] = 7;
+    asked.words.truncate(131_072);
+    let found = kept.find(&asked, |_| true);
+    assert_eq!(found.unwrap().place, 16_384);
+    kept.open(0, &asked, found);
+    let memory = kept.memories[0].as_ref().unwrap();
+    assert_eq!(memory.words.as_ptr(), buffer);
+    assert_eq!(memory.words, asked.words);
+    let copy = kept.wants(0, 16_384, 131_072).unwrap();
+    kept.took(0, copy);
+    assert!(kept.close(0, 1.0));
+    assert_eq!(kept.find(&asked, |_| true).unwrap().place, copy.1);
+    asked.words[16_385] = 16_385;
+    assert_eq!(kept.find(&asked, |_| true).unwrap().place, 16_384);
+    let mut off = Kept::new(1, Holding::NOTHING, 0.0);
+    off.open(0, &asked, None);
+    assert!(!off.holds(0));
 }

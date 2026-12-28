@@ -1,5 +1,5 @@
 use super::{ATTEND_BLOCK, GROUP, HEAD, warp_sum};
-use crate::format::{Core, Half};
+use crate::format::Core;
 use cuda_device::{SharedArray, kernel, launch_bounds, thread, warp};
 use cuda_host::cuda_module;
 
@@ -66,8 +66,8 @@ pub mod gpu {
     }
 
     #[inline(always)]
-    fn half_pair(a: f32, b: f32) -> u32 {
-        (a as f16).to_bits() as u32 | ((b as f16).to_bits() as u32) << 16
+    fn pair<K: Core>(a: f32, b: f32) -> u32 {
+        K::round(a) as u32 | (K::round(b) as u32) << 16
     }
 
     #[inline(always)]
@@ -84,8 +84,8 @@ pub mod gpu {
 
     #[kernel(unchecked_indexing)]
     #[launch_bounds(128)]
-    pub unsafe fn attend<C: Core>(
-        qkv: *const f32,
+    pub unsafe fn attend<C: Core, K: Core, const CAUSAL: bool>(
+        queries: *const f32,
         keys: *const u32,
         values: *const u32,
         out: *mut f32,
@@ -98,6 +98,8 @@ pub mod gpu {
         heads: u32,
         kv_heads: u32,
         parts: u32,
+        query_stride: u32,
+        scale: f32,
     ) {
         let lane = warp::lane_id();
         let (group, part) = (lane / 4, lane % 4);
@@ -118,20 +120,23 @@ pub mod gpu {
         } else {
             (unit * GROUP, thread::blockIdx_x())
         };
-        let limit = before
-            + if single {
-                1
-            } else {
-                (first_token + GROUP).min(tokens)
-            };
+        let limit = if !CAUSAL {
+            tokens
+        } else {
+            before
+                + if single {
+                    1
+                } else {
+                    (first_token + GROUP).min(tokens)
+                }
+        };
         let span = limit.div_ceil(parts).next_multiple_of(GROUP);
         let start = if single { unit * span } else { 0 };
         let end = (start + span).min(limit);
         unsafe {
-            let width = (heads + 2 * kv_heads) * HEAD;
-            let row_step = if single { HEAD } else { width };
-            let query = qkv
-                .add(first_token as usize * width as usize)
+            let row_step = if single { HEAD } else { query_stride };
+            let query = queries
+                .add(first_token as usize * query_stride as usize)
                 .add((first_head * HEAD + group * row_step + part * 2) as usize);
             let cache = (first_head / shared * context * HEAD / 2) as usize;
             let keys = keys.add(cache + (group * HEAD / 2 + part) as usize);
@@ -143,7 +148,7 @@ pub mod gpu {
                 #[unroll]
                 for i in 0..4usize {
                     let p = query.add(k * 16 + i / 2 * 8 + i % 2 * 8 * row_step as usize);
-                    queries[k][i] = half_pair(p.read(), p.add(1).read());
+                    queries[k][i] = pair::<K>(p.read(), p.add(1).read());
                 }
             }
             let mut top = [f32::MIN; 2];
@@ -171,7 +176,7 @@ pub mod gpu {
                 for k in 0..8usize {
                     #[unroll]
                     for g in 0..2usize {
-                        score[g] = Half::mma(score[g], queries[k], key_part[k][g]);
+                        score[g] = K::mma(score[g], queries[k], key_part[k][g]);
                     }
                 }
                 let before_top = top;
@@ -179,13 +184,13 @@ pub mod gpu {
                 for g in 0..2usize {
                     #[unroll]
                     for i in 0..4usize {
-                        let seen = key + g as u32 * 8 + part * 2 + i as u32 % 2
-                            <= before + if single { 0 } else { first_token + row[i / 2] };
-                        score[g][i] = if seen {
-                            score[g][i] * 0.088388347648318447
+                        let column = key + g as u32 * 8 + part * 2 + i as u32 % 2;
+                        let seen = if CAUSAL {
+                            column <= before + if single { 0 } else { first_token + row[i / 2] }
                         } else {
-                            f32::MIN
+                            column < tokens
                         };
+                        score[g][i] = if seen { score[g][i] * scale } else { f32::MIN };
                         top[i / 2] = top[i / 2].max(score[g][i]);
                     }
                 }
@@ -221,11 +226,11 @@ pub mod gpu {
                         (b - top[r]).exp()
                     };
                     sum[r] += a + b;
-                    shares[i] = half_pair(a, b);
+                    shares[i] = pair::<K>(a, b);
                 }
                 #[unroll]
                 for n in 0..16usize {
-                    mixed[n] = Half::mma(mixed[n], shares, value_part[n]);
+                    mixed[n] = K::mma(mixed[n], shares, value_part[n]);
                 }
                 key += GROUP;
             }

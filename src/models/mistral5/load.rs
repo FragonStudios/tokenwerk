@@ -356,6 +356,7 @@ impl Mistral5 {
         let few = rows_of(agents);
         let reach = (context > config.chosen).then_some((few, context, config.chosen));
         Ok(Self {
+            vision: None,
             embed: device.upload(&load.matrix("token_embd", config.vocab, hidden)?)?,
             output,
             outline,

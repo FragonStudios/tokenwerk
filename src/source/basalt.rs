@@ -66,7 +66,10 @@ impl Pack {
             path: path.into(),
             keys,
             sections,
-            file: TensorFile { map, entries },
+            file: TensorFile {
+                maps: vec![map],
+                entries,
+            },
         })
     }
 
@@ -106,10 +109,37 @@ fn entry(t: &Value, section: &Range<usize>) -> Result<Option<Entry>, String> {
     if t["bytes"].as_u64() != Some(bytes.len() as u64) || bytes.end > section.end {
         return Err("basalt: a tensor does not match its shape".into());
     }
-    Ok(Some(Entry { shape, kind, bytes }))
+    Ok(Some(Entry {
+        shard: 0,
+        shape,
+        kind,
+        bytes,
+    }))
 }
 
 impl Source for Pack {
+    fn has_vision(&self) -> bool {
+        self.file.entries.contains_key("v.patch_embd")
+    }
+    fn check_vision(&self) -> Result<(), String> {
+        for (field, expected) in [
+            ("block_count", 30),
+            ("embedding_length", 2048),
+            ("feed_forward_length", 6144),
+            ("head_count", 16),
+            ("patch_size", 14),
+            ("spatial_merge_size", 2),
+            ("image_size", 1540),
+            ("rope.freq_base", 10000),
+        ] {
+            let key = format!("mistral5.vision.{field}");
+            if self.keys[&key].as_f64() != Some(expected as f64) {
+                return Err(format!("unsupported {key}"));
+            }
+        }
+        Ok(())
+    }
+
     fn recipe(&self) -> Result<Recipe, String> {
         let architecture = self.text("general.architecture")?;
         if architecture != "mistral5" {
@@ -134,6 +164,7 @@ impl Source for Pack {
             merges: &self.texts("tokenizer.ggml.merges")?,
             words: self.text("mistral5.tokenizer.pattern")?,
             normalize: false,
+            user_defined: None,
         }
         .build()
     }
@@ -149,8 +180,9 @@ impl Source for Pack {
                 .ok_or(format!("basalt: no section {name}"))
         };
         let all = section("experts")?;
-        let layout = String::from_utf8_lossy(&self.file.map[section("experts.layout")?.clone()])
-            .into_owned();
+        let layout =
+            String::from_utf8_lossy(&self.file.maps[0][section("experts.layout")?.clone()])
+                .into_owned();
         let mut starts = Vec::new();
         for line in layout
             .lines()

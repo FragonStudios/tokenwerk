@@ -114,43 +114,58 @@ impl Shared {
     pub fn measure(m: &mut dyn Model, prompts: &[Vec<u32>]) -> Res<Self> {
         let agents = prompts.len();
         let shipped = m.shipped_together(agents);
-        let (most, copied) = (shipped.guessing.most, shipped.copying.most);
-        let copied = (copied * agents).min(ROWS_TOGETHER.saturating_sub(agents));
+        let most = shipped.guessing.most;
+        let copied = if shipped.copying.is_off() {
+            0
+        } else {
+            (shipped.copying.most * agents).min(ROWS_TOGETHER.saturating_sub(agents))
+        };
         let all = |most, keep, go_on| Guessing { most, keep, go_on };
-        let mut rules = vec![(Guessing::OFF, 0), (all(1, NEVER, NEVER), 0)];
+        let mut rules = vec![(Guessing::OFF, 0)];
+        let probe = (most > 0).then_some(all(1, NEVER, NEVER));
+        rules.extend(probe.map(|rule| (rule, 0)));
         rules.extend((1..=most).map(|n| (all(n, 0.0, 0.0), 0)));
         let limited = |&v: &f32| (1..=most).map(move |n| (all(n, v, v), 0));
         rules.extend(LIMITS.iter().flat_map(limited));
         let more = (most + 1..=copied / agents).map(|n| n * agents);
         let rest = (!copied.is_multiple_of(agents)).then_some(copied);
-        rules.extend(more.chain(rest).map(|rows| (all(1, NEVER, NEVER), rows)));
-        m.tune_crowd(all(most, 0.0, 0.0), Reading::Usual)?;
-        start_all(m, prompts)?;
-        beat_with(m, &vec![Offer::default(); agents])?;
+        rules.extend(
+            more.chain(rest)
+                .map(|rows| (probe.unwrap_or(Guessing::OFF), rows)),
+        );
         let mut samples = Vec::new();
-        for &(rule, copied) in (0..BLOCKS).flat_map(|_| &rules) {
-            m.tune_crowd(rule, Reading::Usual)?;
-            let offer = |text| {
-                let words = vec![0; copied / agents + usize::from(text < copied % agents)];
-                Offer {
-                    is_alone: !words.is_empty(),
-                    words,
-                    sure: 1.0,
-                }
+        let split = rules.partition_point(|(rule, _)| rule.most == 0);
+        for rules in [&rules[..split], &rules[split..]] {
+            let Some(&(warm, _)) = rules.first() else {
+                continue;
             };
-            let offers: Vec<Offer> = (0..agents).map(offer).collect();
-            for n in 0..=BEATS {
-                m.last_beat();
-                let t = Instant::now();
-                let found = beat_with(m, &offers)?;
-                let ms = t.elapsed().as_secs_f64() * 1e3;
-                if n > 0 {
-                    samples.push(Sample {
-                        is_guessing: rule.most > 0,
-                        ms,
-                        accepted: found.iter().map(Vec::len).sum(),
-                        beat: m.last_beat(),
-                    });
+            m.tune_crowd(warm, Reading::Usual)?;
+            start_all(m, prompts)?;
+            beat_with(m, &vec![Offer::default(); agents])?;
+            for &(rule, copied) in (0..BLOCKS).flat_map(|_| rules) {
+                m.tune_crowd(rule, Reading::Usual)?;
+                let offer = |text| {
+                    let words = vec![0; copied / agents + usize::from(text < copied % agents)];
+                    Offer {
+                        is_alone: !words.is_empty(),
+                        words,
+                        sure: 1.0,
+                    }
+                };
+                let offers: Vec<Offer> = (0..agents).map(offer).collect();
+                for n in 0..=BEATS {
+                    m.last_beat();
+                    let t = Instant::now();
+                    let found = beat_with(m, &offers)?;
+                    let ms = t.elapsed().as_secs_f64() * 1e3;
+                    if n > 0 {
+                        samples.push(Sample {
+                            is_guessing: rule.most > 0 || copied > 0,
+                            ms,
+                            accepted: found.iter().map(Vec::len).sum(),
+                            beat: m.last_beat(),
+                        });
+                    }
                 }
             }
         }
@@ -175,6 +190,13 @@ impl Shared {
     }
 
     pub fn total(&self, walks: &[&Walk], rule: &Writing) -> f64 {
+        if *rule == Writing::PLAIN {
+            return if self.plain > 0.0 {
+                1e3 * self.agents as f64 / self.plain
+            } else {
+                0.0
+            };
+        }
         let many = walks.len().max(4 * self.agents);
         let walks: Vec<&Walk> = walks.iter().copied().cycle().take(many).collect();
         self.drive(&walks, rule)

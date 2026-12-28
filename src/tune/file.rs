@@ -28,6 +28,14 @@ pub struct Tuned {
 }
 
 impl Origin {
+    pub fn filename(&self) -> String {
+        let mut gpu = self.gpu.to_ascii_lowercase();
+        gpu.retain(|c| c.is_ascii_alphanumeric());
+        let version = format!("{}\n{}\n{}", self.gpu, self.driver, self.engine);
+        let id = crate::sums::add(crate::sums::START, version.as_bytes());
+        format!("{}-{gpu}-{id:016x}.tuned", self.model)
+    }
+
     fn parts(&self) -> [(&'static str, &str); 4] {
         [
             ("gpu", &self.gpu),
@@ -266,26 +274,6 @@ pub fn folder() -> Option<PathBuf> {
     })
 }
 
-pub fn name_of(model: &Path, weights: &str, gpu: &str) -> String {
-    let is_file = ["gguf", "basalt"]
-        .iter()
-        .any(|&e| model.extension().is_some_and(|own| own == e));
-    let own = if is_file {
-        model.file_stem()
-    } else {
-        model.file_name()
-    };
-    let own = own.unwrap_or(model.as_os_str()).to_string_lossy();
-    let own = format!("{own} {weights} {gpu}");
-    let plain = |c: char| match c.is_ascii_alphanumeric() {
-        true => c.to_ascii_lowercase(),
-        false => '-',
-    };
-    let plain: String = own.chars().map(plain).collect();
-    let parts: Vec<&str> = plain.split('-').filter(|part| !part.is_empty()).collect();
-    parts.join("-")
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::costs::tests::known;
@@ -437,10 +425,33 @@ mod tests {
     }
 
     #[test]
-    fn names_are_plain() {
-        let name = |path: &str, weights| name_of(Path::new(path), weights, "NVIDIA X1");
-        let long = "some-model-1-5-int8-nvidia-x1";
-        assert_eq!(name("/models/Some Model-1.5.gguf", "int8"), long);
-        assert_eq!(name("/models/One-0.6B/", ""), "one-0-6b-nvidia-x1");
+    fn cache_paths_are_separate_for_each_weight_format_and_machine() {
+        let own = origin();
+        let key = own.filename();
+        assert!(key.starts_with("0123-somegpu10-") && key.ends_with(".tuned"));
+        for other in [
+            Origin {
+                model: "0123-Int8".into(),
+                ..own.clone()
+            },
+            Origin {
+                model: "0124".into(),
+                ..own.clone()
+            },
+            Origin {
+                driver: "2".into(),
+                ..own.clone()
+            },
+            Origin {
+                engine: "other".into(),
+                ..own.clone()
+            },
+            Origin {
+                gpu: "Some GPU 20".into(),
+                ..own.clone()
+            },
+        ] {
+            assert_ne!(other.filename(), key);
+        }
     }
 }

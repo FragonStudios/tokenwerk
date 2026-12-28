@@ -3,7 +3,7 @@ use crate::matrix::Storage;
 use crate::source::Source;
 use crate::sums;
 use crate::tune::{self, Origin, Stored};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub struct Numbers {
     pub origin: Origin,
@@ -16,19 +16,32 @@ fn engine(program: &[u8]) -> String {
 }
 
 impl Numbers {
-    pub fn of(model: &Path, source: &dyn Source, target: Option<Storage>) -> Res<Self> {
+    pub fn of(source: &dyn Source, target: Option<Storage>) -> Res<Self> {
         let (gpu, driver) = gpu_and_driver()?;
-        let weights = target.map_or(String::new(), |target| format!("{target:?}"));
-        let name = tune::name_of(model, &weights, &gpu);
-        Ok(Self {
-            place: tune::folder().map(|folder| folder.join(format!("{name}.tuned"))),
-            origin: Origin {
-                gpu,
-                driver,
-                engine: engine(&std::fs::read(std::env::current_exe()?)?),
-                model: format!("{:016x}", source.file().check_sum()),
-            },
-        })
+        let weights = target.map_or(String::new(), |target| format!("-{target:?}"));
+        let origin = Origin {
+            gpu,
+            driver,
+            engine: engine(&std::fs::read(std::env::current_exe()?)?),
+            model: format!("{:016x}{weights}", source.file().check_sum()),
+        };
+        let place = tune::folder().map(|folder| folder.join(origin.filename()));
+        Ok(Self { place, origin })
+    }
+
+    pub fn for_server(self, measure: impl FnOnce(PathBuf, Origin) -> Res<tune::Tuned>) -> Stored {
+        let stored = self.stored();
+        let Some(path) = self.place else {
+            return stored;
+        };
+        if stored.tuned().is_some() {
+            return stored;
+        }
+        eprintln!("measuring before serving, saving to {}", path.display());
+        match measure(path.clone(), self.origin.clone()) {
+            Ok(_) => tune::stored(&path, &self.origin),
+            Err(why) => Stored::Unfit(path, format!("automatic tuning failed: {why}")),
+        }
     }
 
     pub fn stored(&self) -> Stored {

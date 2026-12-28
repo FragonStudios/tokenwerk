@@ -13,7 +13,10 @@ cuda-device = { git = "https://github.com/NVIDIA/cuda-rust", rev = "42786cc8aaf8
 cuda-host = { git = "https://github.com/NVIDIA/cuda-rust", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
 cuda-core = { git = "https://github.com/NVIDIA/cuda-rust", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
 ahash = "0.8"
-serde = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 memmap2 = "0.9"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+base64 = "0.22"
+sha2 = "0.10"

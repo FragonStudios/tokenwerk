@@ -19,10 +19,7 @@ pub fn texts(
     tok: &Tokenizer,
     first: Option<u32>,
 ) -> Res<Vec<Text>> {
-    let encode = |text: &str| -> Res<Vec<u32>> {
-        let found = tok.encode(text, false).map_err(|e| e.to_string())?;
-        Ok(first.iter().chain(found.get_ids()).copied().collect())
-    };
+    let encode = |text: &str| crate::source::encode(tok, first, text);
     let all = std::fs::read_to_string(path)?;
     if lengths.is_empty() {
         let line = |line: &str| -> Res<Text> {

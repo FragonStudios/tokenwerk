@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+pub const SKIP: u32 = u32::MAX;
 const KEY: usize = 4;
 const TRIES: usize = 64;
 const LONGEST: usize = 64;
@@ -29,7 +30,10 @@ impl Repeats {
     }
 
     fn key(&self) -> Option<[u32; KEY]> {
-        self.words.last_chunk().copied()
+        self.words
+            .last_chunk::<KEY>()
+            .filter(|key| !key.contains(&SKIP))
+            .copied()
     }
 
     fn push(&mut self, word: u32) {
@@ -59,7 +63,10 @@ impl Repeats {
     pub fn longest(&self) -> Option<Repeat> {
         let same = |end: usize| {
             let pairs = self.words[..end].iter().rev().zip(self.words.iter().rev());
-            pairs.take(LONGEST).take_while(|(a, b)| a == b).count()
+            pairs
+                .take(LONGEST)
+                .take_while(|(a, b)| a == b && **a != SKIP)
+                .count()
         };
         let mut best: Option<Repeat> = None;
         for end in self.ends() {
@@ -76,13 +83,26 @@ impl Repeats {
 
     pub fn after(&self, repeat: &Repeat, count: usize) -> Vec<u32> {
         let known = &self.words[repeat.end..];
-        known.iter().copied().cycle().take(count).collect()
+        known
+            .iter()
+            .copied()
+            .cycle()
+            .take(count)
+            .take_while(|&word| word != SKIP)
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_rows_never_become_copy_candidates() {
+        let text = of(&[1, 2, 3, 4, SKIP, SKIP, SKIP, SKIP, 1, 2, 3, 4]);
+        assert!(text.after(&text.longest().unwrap(), 5).is_empty());
+        assert!(of(&[SKIP; 10]).longest().is_none());
+    }
 
     fn of(words: &[u32]) -> Repeats {
         let mut all = Repeats::default();

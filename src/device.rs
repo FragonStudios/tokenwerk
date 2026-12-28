@@ -1,4 +1,5 @@
 mod products;
+mod rotate;
 mod weights;
 
 pub use self::products::{Batch, DigitBatch, Digits, Few, Frame, Plane, Single};
@@ -9,7 +10,7 @@ use crate::kernels::{
 };
 use crate::profile::{Profile, Work};
 use crate::sums;
-use cuda_core::memory::{memcpy_dtod_async, memset_d8_async};
+use cuda_core::memory::{memcpy_dtod_async, memcpy_htod_async, memset_d8_async};
 use cuda_core::{CudaContext, CudaModule, DeviceBuffer, Event, LaunchConfig, Stream, sys};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -23,23 +24,19 @@ const MEGABYTES: usize = 8;
 
 macro_rules! for_format {
     ($storage:expr, $format:ident => $launch:expr) => {
+        for_format!(@select $storage, $format => $launch, Bf16 F16 Int8 MxFp8;
+            _ => return Err("unsupported storage for thin projection".into()))
+    };
+    (dense $storage:expr, $format:ident => $launch:expr) => {
+        for_format!(@select $storage, $format => $launch, Bf16 F16 Int8 MxFp8 MxFp4 Ternary;)
+    };
+    (@select $storage:expr, $format:ident => $launch:expr, $($kind:ident)+; $($other:tt)*) => {
         match $storage {
-            crate::matrix::Storage::Bf16 => {
-                type $format = crate::format::Bf16;
+            $(crate::matrix::Storage::$kind => {
+                type $format = crate::format::$kind;
                 $launch
-            }
-            crate::matrix::Storage::F16 => {
-                type $format = crate::format::F16;
-                $launch
-            }
-            crate::matrix::Storage::Int8 => {
-                type $format = crate::format::Int8;
-                $launch
-            }
-            crate::matrix::Storage::MxFp8 => {
-                type $format = crate::format::MxFp8;
-                $launch
-            }
+            },)+
+            $($other)*
         }
     };
 }
@@ -153,6 +150,7 @@ pub struct Device {
     lane: Cell<Lane>,
     is_shared: Cell<bool>,
     pub dense: dense::gpu::LoadedModule,
+    rotations: std::cell::OnceCell<rotate::Workspace>,
     pub packed: packed::gpu::LoadedModule,
     pub tiles: tiles::gpu::LoadedModule,
     pub fast: fast::gpu::LoadedModule,
@@ -180,6 +178,7 @@ impl Device {
         let ahead = context.new_stream()?;
         Ok(Self {
             dense: dense::gpu::load(&context)?,
+            rotations: Default::default(),
             packed: packed::gpu::load(&context)?,
             tiles: tiles::gpu::load(&context)?,
             fast: fast::gpu::load(&context)?,
@@ -267,6 +266,23 @@ impl Device {
         Ok(DeviceBuffer::from_host(&self.stream, values)?)
     }
 
+    pub fn put_ids(&self, to: &mut DeviceBuffer<u32>, ids: &[u32]) -> Res<()> {
+        fits(ids.len(), to.len(), "token ids")?;
+        let stream = self.now();
+        self.context.bind_to_thread()?;
+        let copy = unsafe {
+            memcpy_htod_async(
+                to.cu_deviceptr(),
+                ids.as_ptr(),
+                size_of_val(ids),
+                stream.cu_stream(),
+            )
+        };
+        let done = stream.synchronize();
+        copy?;
+        Ok(done?)
+    }
+
     pub fn copy(&self, from: *const f32, to: *mut f32, count: usize) -> Res<()> {
         let (s, bytes) = (self.now(), size_of::<f32>() * count);
         self.context.bind_to_thread()?;
@@ -329,10 +345,11 @@ impl Device {
         );
         let (s, width) = (self.now(), table.cols as u32);
         unsafe {
-            for_format!(table.storage, F => {
+            for_format!(dense table.storage, F => {
                 self.dense.embed::<F>(s, blocks, codes, scales, ids, out, width)?
             });
         }
+        self.unrotate_embeddings(table, out, count)?;
         Ok(())
     }
 
@@ -387,6 +404,22 @@ impl Device {
 mod tests {
     use super::*;
     use crate::kernels::search::SEARCHED;
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn only_the_requested_ids_are_uploaded() -> Res<()> {
+        let device = Device::open(1e-5, 1)?;
+        let mut ids = device.zeroed::<u32>(16384)?;
+        for count in [1, 2, 4, 8, 16384] {
+            let words: Vec<u32> = (1..=count).collect();
+            device.put_ids(&mut ids, &words)?;
+            let placed = ids.to_host_vec(device.now())?;
+            assert_eq!(placed[..words.len()], words);
+            assert!(placed[words.len()..].iter().all(|&id| id == 0));
+        }
+        assert!(device.put_ids(&mut ids, &vec![0; 16385]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn memory_shared_with_the_host_counts_what_the_host_can_give() {

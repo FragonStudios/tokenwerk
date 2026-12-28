@@ -74,7 +74,7 @@ impl Mistral5 {
 
     pub fn draft(&self, pos: usize, ids: &[u32], d: &mut Drafter) -> Res<()> {
         let (tokens, hidden) = (ids.len(), self.config.hidden);
-        self.embed_words(ids, d)?;
+        self.embed_words(ids, d, Some(pos + 1))?;
         let (row, base) = (pos - d.entered_from, ptr(&d.base));
         if self.is_batch(tokens) {
             let states = d.entered.digits().from_row(row, hidden);
@@ -86,16 +86,29 @@ impl Mistral5 {
         self.draft_on(tokens, pos, d)
     }
 
-    fn embed_words(&self, ids: &[u32], d: &mut Drafter) -> Res<()> {
-        let mut all = ids.to_vec();
-        all.resize(self.space.tokens, 0);
-        d.ids.copy_from_host(self.device.now(), &all)?;
-        self.embed_drafts(ids.len(), ptr(&d.ids), d)
+    fn embed_words(&self, ids: &[u32], d: &mut Drafter, pos: Option<usize>) -> Res<()> {
+        self.device.put_ids(&mut d.ids, ids)?;
+        self.embed_drafts(ids.len(), ptr(&d.ids), d, pos)
     }
 
-    pub fn embed_drafts(&self, tokens: usize, ids: *const u32, d: &Drafter) -> Res<()> {
+    pub fn embed_drafts(
+        &self,
+        tokens: usize,
+        ids: *const u32,
+        d: &Drafter,
+        pos: Option<usize>,
+    ) -> Res<()> {
         let update = ptr(&self.update);
         self.device.embed(&self.embed, ids, tokens, update)?;
+        if let (Some(images), Some(pos)) = (&self.vision, pos) {
+            images.insert(
+                &self.device,
+                self.crowd.agent.get(),
+                &self.update,
+                pos,
+                tokens,
+            )?;
+        }
         let update = Parts::single(update);
         self.mix(tokens, update, &d.one, &d.token_norm, &self.routed)?;
         self.linear(
@@ -153,7 +166,7 @@ impl Mistral5 {
         let (hidden, base) = (self.config.hidden, ptr(&d.base));
         let state = Parts::single(self.drafted(d));
         self.mix(1, state, &d.one, &d.state_norm, &d.guessed)?;
-        self.embed_words(&[token], d)?;
+        self.embed_words(&[token], d, None)?;
         let state = (ptr(&d.guessed.values) as *const f32, hidden);
         self.few(1, "enter", &d.enter[1], state, base, ADD)?;
         self.draft_on(1, d.next, d)?;

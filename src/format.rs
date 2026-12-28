@@ -64,7 +64,11 @@ pub trait Format {
 
     #[inline(always)]
     fn pack(v: f32) -> u16 {
-        Self::Core::round(v)
+        if Self::SCALED {
+            (v.to_bits() >> 16) as u16
+        } else {
+            Self::Core::round(v)
+        }
     }
 }
 
@@ -72,6 +76,8 @@ pub struct Bf16;
 pub struct F16;
 pub struct Int8;
 pub struct MxFp8;
+pub struct MxFp4;
+pub struct Ternary;
 
 impl Format for Bf16 {
     type Core = Brain;
@@ -122,11 +128,6 @@ impl Format for Int8 {
     unsafe fn scale(scales: *const u8, group: usize) -> f32 {
         unsafe { Half::widen((scales as *const u16).add(group).read()) }
     }
-
-    #[inline(always)]
-    fn pack(v: f32) -> u16 {
-        (v.to_bits() >> 16) as u16
-    }
 }
 
 impl Format for MxFp8 {
@@ -147,10 +148,51 @@ impl Format for MxFp8 {
     unsafe fn scale(scales: *const u8, group: usize) -> f32 {
         unsafe { f32::from_bits((scales.add(group).read() as u32) << 23) }
     }
+}
+
+impl Format for MxFp4 {
+    type Core = Brain;
+    const PER_WORD: u32 = 16;
+    const SCALED: bool = true;
+    const PACKING: u32 = 4;
 
     #[inline(always)]
-    fn pack(v: f32) -> u16 {
-        (v.to_bits() >> 16) as u16
+    fn value(word: u64, i: u32) -> f32 {
+        let code = (word >> (4 * i)) as u32;
+        let magnitude = code & 7;
+        let bits = if magnitude < 2 {
+            magnitude * 0x3f00_0000
+        } else {
+            (magnitude + 252) << 22
+        };
+        f32::from_bits(bits | (code & 8) << 28)
+    }
+
+    #[inline(always)]
+    unsafe fn scale(scales: *const u8, group: usize) -> f32 {
+        let exponent = unsafe { scales.add(group).read() };
+        match exponent {
+            0 => f32::from_bits(1 << 22),
+            255 => f32::NAN,
+            _ => f32::from_bits((exponent as u32) << 23),
+        }
+    }
+}
+
+impl Format for Ternary {
+    type Core = Brain;
+    const PER_WORD: u32 = 32;
+    const SCALED: bool = true;
+    const PACKING: u32 = 8;
+
+    #[inline(always)]
+    fn value(word: u64, i: u32) -> f32 {
+        ((word >> (2 * i)) as u32 & 3) as f32 - 1.0
+    }
+
+    #[inline(always)]
+    unsafe fn scale(scales: *const u8, group: usize) -> f32 {
+        unsafe { Int8::scale(scales, group >> 2) }
     }
 }
 

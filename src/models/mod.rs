@@ -1,6 +1,12 @@
+mod block;
 pub mod decoder;
+pub mod gated_attention;
+pub mod hybrid;
+mod images;
 pub mod mistral5;
+mod projection;
 pub mod qwen3;
+pub mod recurrent;
 
 use crate::device::{Device, Res};
 use crate::kept::Holding;
@@ -13,6 +19,7 @@ use crate::source::Source;
 
 pub enum Recipe {
     Qwen3(qwen3::Config),
+    Hybrid(hybrid::Config),
     Mistral5(mistral5::Config),
 }
 
@@ -108,6 +115,13 @@ pub trait Model {
         1
     }
 
+    fn enable_images(&mut self, _source: &dyn Source) -> Res<()> {
+        Err("images unavailable for this model".into())
+    }
+    fn place_image(&mut self, _slot: usize, _image: &crate::picture::Placed) -> Res<()> {
+        Err("images disabled".into())
+    }
+
     fn begin(&mut self, _slot: usize) -> Res<()> {
         Ok(())
     }
@@ -198,7 +212,7 @@ pub trait Model {
 impl Recipe {
     pub fn first_token(&self) -> Option<u32> {
         match self {
-            Recipe::Qwen3(_) => None,
+            Recipe::Qwen3(_) | Recipe::Hybrid(_) => None,
             Recipe::Mistral5(c) => Some(c.bos),
         }
     }
@@ -206,8 +220,22 @@ impl Recipe {
     pub fn most_context(&self) -> usize {
         match self {
             Recipe::Qwen3(_) => MAX_KEYS,
+            Recipe::Hybrid(c) => c.context,
             Recipe::Mistral5(_) => usize::MAX,
         }
+    }
+
+    pub fn context_for(&self, prompt: usize, ahead: usize, least: usize) -> Res<usize> {
+        let limit = self.most_context();
+        let used = prompt.checked_add(ahead).ok_or("context length overflow")?;
+        if used > limit {
+            return Err(format!("{used} tokens exceed the context of {limit}").into());
+        }
+        let padded = used
+            .checked_add(8)
+            .and_then(|n| n.max(least).checked_next_multiple_of(256))
+            .ok_or("context length overflow")?;
+        Ok(padded.min(limit))
     }
 
     pub fn room(&self, file: usize, context: usize, slots: usize) -> Room {
@@ -218,6 +246,7 @@ impl Recipe {
                 copy: 0,
                 most: 1,
             },
+            Recipe::Hybrid(c) => c.room(file, context),
             Recipe::Mistral5(c) => c.room(file, context, slots),
         }
     }
@@ -225,13 +254,22 @@ impl Recipe {
     pub fn last_token(&self) -> u32 {
         match self {
             Recipe::Qwen3(c) => c.eos,
+            Recipe::Hybrid(c) => c.stops[0],
             Recipe::Mistral5(c) => c.eos,
+        }
+    }
+
+    pub fn extra_stops(&self) -> Vec<u32> {
+        match self {
+            Recipe::Hybrid(c) => c.stops[1..].to_vec(),
+            _ => Vec::new(),
         }
     }
 
     pub fn form(&self) -> Option<Box<dyn Form>> {
         match self {
             Recipe::Qwen3(_) => None,
+            Recipe::Hybrid(_) => Some(Box::new(hybrid::chat::QwenForm)),
             Recipe::Mistral5(_) => Some(Box::new(mistral5::chat::MistralForm)),
         }
     }
@@ -245,10 +283,14 @@ impl Recipe {
         agents: usize,
     ) -> Res<Box<dyn Model>> {
         Ok(match self {
-            Recipe::Qwen3(_) if layers.is_some() => {
+            Recipe::Qwen3(_) | Recipe::Hybrid(_) if layers.is_some() => {
                 return Err("--steps works with Mistral 5 Nano only".into());
             }
             Recipe::Qwen3(c) => Box::new(decoder::Decoder::load(c, source, target, context)?),
+            Recipe::Hybrid(_) if target.is_some() => {
+                return Err("hybrid decoder uses the checkpoint's stored precision".into());
+            }
+            Recipe::Hybrid(c) => Box::new(hybrid::Decoder::load(c, source, context, agents)?),
             Recipe::Mistral5(_) if target.is_some() => {
                 return Err("this model keeps the formats of its file".into());
             }
@@ -299,6 +341,16 @@ pub fn start_all(m: &mut dyn Model, prompts: &[Vec<u32>]) -> Res<Vec<Writer>> {
     Ok(each
         .map(|(prompt, first)| Writer::new(prompt, first, Writing::PLAIN))
         .collect())
+}
+
+fn accepted(window: &[(u32, f32)], found: &[u32], vocab: usize) -> Res<Vec<u32>> {
+    let guesses = window.iter().zip(found);
+    let right = guesses.take_while(|(guess, own)| guess.0 == **own).count();
+    let new = &found[..right + 1];
+    match new.iter().any(|&id| id as usize >= vocab) {
+        true => Err("no finite logit".into()),
+        false => Ok(new.to_vec()),
+    }
 }
 
 fn check_tokens(tokens: &[u32], pos: usize, chunk: usize, context: usize, vocab: usize) -> Res<()> {

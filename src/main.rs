@@ -14,6 +14,7 @@ mod models;
 mod numbers;
 mod outline;
 mod packed;
+mod picture;
 mod profile;
 mod recall;
 mod repeats;
@@ -39,14 +40,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.peek().is_some_and(|a| a == "--limits") {
         return limits::print();
     }
+    if args.next_if(|a| a == "--mxfp4").is_some() {
+        let (Some(input), Some(out), None) = (args.next(), args.next(), args.next()) else {
+            return Err("usage: tokenwerk --mxfp4 MODEL NEW_DIRECTORY".into());
+        };
+        return source::mxfp4::export(input.as_ref(), out.as_ref());
+    }
     if std::env::args().any(|a| a == "--serve") {
         return serving::main(std::env::args().skip(1));
+    }
+    if args.next_if(|a| a == "--image-rows").is_some() {
+        return models::mistral5::vision::write_rows(args);
     }
     let mut is_tuning = args.next_if(|a| a == "--tune").is_some();
     let mut is_untuned = false;
     let path = PathBuf::from(
         args.next()
-            .ok_or("usage: tokenwerk [--tune [--context N] [--spare GIGABYTES]] MODEL [--untuned] [--max-new N] [--profile] [--weights int8|fp8] [--trace FILE] [--drafts N] [--steps N] [--bench FILE [--rounds] [--lengths 128,1024 | --agents 1,2,4 [--crowd 3:0.5]]] [--ids 1,2,3 | PROMPT]")?,
+            .ok_or("usage: tokenwerk [--tune] MODEL [--context N] [--spare GIGABYTES] [--untuned] [--max-new N] [--profile] [--weights int8|fp8] [--trace FILE] [--drafts N] [--steps N] [--bench FILE [--rounds] [--lengths 128,1024 | --agents 1,2,4 [--crowd 3:0.5]]] [--ids 1,2,3 | PROMPT]")?,
     );
     let (mut max_new, mut ids, mut prompt) =
         (64usize, None, String::from("The capital of Austria is"));
@@ -110,16 +120,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let source = source::open(&path)?;
     let recipe = source.recipe()?;
     let (first, last) = (recipe.first_token(), recipe.last_token());
+    let extra = recipe.extra_stops();
+    let stopped = |token: u32| token == last || extra.contains(&token);
     let tok = source.tokenizer()?;
     let ids = match ids {
         Some(v) => v,
-        None => {
-            let text = tok.encode(prompt, false).map_err(|e| e.to_string())?;
-            first
-                .into_iter()
-                .chain(text.get_ids().iter().copied())
-                .collect()
-        }
+        None => source::encode(&tok, first, &prompt)?,
     };
     if ids.is_empty() {
         return Err("an empty prompt".into());
@@ -129,7 +135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(path) => bench::texts(path.as_ref(), &lengths, &tok, first)?,
         None => Vec::new(),
     };
-    let mut numbers = numbers::Numbers::of(&path, source.as_ref(), target)?;
+    let mut numbers = numbers::Numbers::of(source.as_ref(), target)?;
     if is_untuned && !is_tuning {
         numbers.place = None;
     }
@@ -147,15 +153,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let space = match is_tuning && agents.is_empty() {
         true => {
             let context = served.max(tune::CONTEXT).next_multiple_of(256);
-            let file = source::size_of(&path)?;
+            let file = source::size_of(&path)? + source.expansion(false);
             let space = space::Space::of(&recipe, file, context, kept::COPIES, spare)?;
             eprintln!("with {context} tokens each: {}", space.told());
             Some(space)
         }
         false => None,
     };
-    let is_first =
-        !is_measuring && matches!(stored, tune::Stored::Missing(_) | tune::Stored::Begun(_));
+    let is_first = !is_measuring
+        && recipe.most_context() > tune::ROOM
+        && matches!(stored, tune::Stored::Missing(_) | tune::Stored::Begun(_));
     let longest = texts.iter().map(|t| t.ids.len()).max().unwrap_or(ids.len());
     let t = Instant::now();
     let most = match &space {
@@ -165,16 +172,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ahead = if agents.is_empty() {
         max_new
     } else {
-        many::AHEAD * max_new
+        many::AHEAD
+            .checked_mul(max_new)
+            .ok_or("context length overflow")?
     };
-    let own = longest + ahead + 8;
     let least = match (is_tuning || is_first, agents.is_empty()) {
         (false, _) => 0,
         (_, true) => tune::CONTEXT,
         _ => tune::CONTEXT_TOGETHER,
     };
-    let context = own.max(least.min(recipe.most_context()));
-    let context = context.next_multiple_of(256);
+    let context = recipe.context_for(longest, ahead, least)?;
     let mut m = recipe.load(source.as_ref(), target, context, steps, most)?;
     if trace.is_some() {
         *m.trace()? = Some(Vec::new());
@@ -185,10 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         t.elapsed().as_secs_f64()
     );
 
-    let encode = |text: &str| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
-        let found = tok.encode(text, false).map_err(|e| e.to_string())?;
-        Ok(first.iter().chain(found.get_ids()).copied().collect())
-    };
+    let encode = |text: &str| source::encode(&tok, first, text);
     let job = place.map(|path| tune::Job {
         path,
         origin: numbers.origin,
@@ -251,11 +255,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = vec![next];
     let mut rounds = 0;
     let t = Instant::now();
-    while next != last && out.len() < max_new {
+    while !stopped(next) && out.len() < max_new {
         for token in writer.round(m.as_mut())? {
             next = token;
             out.push(token);
-            if token == last || out.len() == max_new {
+            if stopped(token) || out.len() == max_new {
                 break;
             }
         }

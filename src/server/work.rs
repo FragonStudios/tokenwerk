@@ -12,9 +12,10 @@ use tokenizers::{
 };
 
 pub struct Speaker {
+    pub images: bool,
     pub tokenizer: Tokenizer,
-    pub form: Box<dyn Form>,
-    pub last: u32,
+    form: Box<dyn Form>,
+    endings: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -45,7 +46,11 @@ impl Calls {
     }
 }
 
-pub fn encode(tok: &Tokenizer, segments: &[Segment]) -> Result<Vec<u32>, String> {
+pub fn encode(
+    tok: &Tokenizer,
+    segments: &[Segment],
+    ends: &mut Vec<usize>,
+) -> Result<Vec<u32>, String> {
     let (mut ids, mut text) = (Vec::new(), String::new());
     let flush = |text: &mut String, ids: &mut Vec<u32>| -> Result<(), String> {
         if !text.is_empty() {
@@ -63,7 +68,10 @@ pub fn encode(tok: &Tokenizer, segments: &[Segment]) -> Result<Vec<u32>, String>
             Segment::Control(name) => {
                 flush(&mut text, &mut ids)?;
                 let id = tok.token_to_id(name);
-                ids.push(id.ok_or(format!("the model has no token {name}"))?);
+                ids.push(id.ok_or_else(|| format!("the model has no token {name}"))?);
+                if matches!(*name, crate::picture::IMG_END | crate::picture::qwen::END) {
+                    ends.push(ids.len());
+                }
             }
         }
     }
@@ -93,7 +101,38 @@ fn keep(parts: Vec<Part>, stops: &mut Stops, job: &Job) {
 }
 
 impl Speaker {
-    pub fn known(&self, words: &[&str]) -> Result<(), String> {
+    pub fn new(
+        images: bool,
+        tokenizer: Tokenizer,
+        form: Box<dyn Form>,
+        mut endings: Vec<u32>,
+    ) -> Result<Self, String> {
+        if let Some(word) = form.end_of_turn() {
+            let id = tokenizer
+                .token_to_id(word)
+                .ok_or_else(|| format!("the model has no token {word}"))?;
+            if !endings.contains(&id) {
+                endings.push(id);
+            }
+        }
+        let speaker = Self {
+            images,
+            tokenizer,
+            form,
+            endings,
+        };
+        speaker.known(speaker.form.required())?;
+        if let Some(format) = speaker.image_format() {
+            speaker.known(format.controls())?;
+        }
+        Ok(speaker)
+    }
+
+    pub fn image_format(&self) -> Option<crate::picture::Format> {
+        self.images.then(|| self.form.image_format())
+    }
+
+    fn known(&self, words: &[&str]) -> Result<(), String> {
         let missing = words
             .iter()
             .find(|w| self.tokenizer.token_to_id(w).is_none());
@@ -110,8 +149,24 @@ impl Speaker {
         }
         let segments = self.form.prompt(chat)?;
         let open = segments.len().saturating_sub(self.form.opening(chat));
-        let mut prompt = encode(&self.tokenizer, &segments[..open])?;
-        let opening = encode(&self.tokenizer, &segments[open..])?;
+        let mut ends = Vec::new();
+        let mut prompt = encode(&self.tokenizer, &segments[..open], &mut ends)?;
+        let mut images = Vec::with_capacity(ends.len());
+        let mut ends = ends.into_iter();
+        for image in chat.messages.iter().flat_map(|m| &m.images) {
+            let start = ends
+                .next()
+                .and_then(|end| end.checked_sub(image.picture.plan.tokens()))
+                .ok_or("missing image controls")?;
+            images.push(crate::picture::Placed {
+                start,
+                picture: image.picture.clone(),
+            });
+        }
+        if ends.next().is_some() {
+            return Err("unexpected image controls".into());
+        }
+        let opening = encode(&self.tokenizer, &segments[open..], &mut Vec::new())?;
         prompt.extend(&opening);
         if prompt.is_empty() || prompt.len() >= context {
             return Err(format!(
@@ -121,6 +176,7 @@ impl Speaker {
         }
         let room = context - prompt.len();
         let prompt = Prompt {
+            images,
             words: prompt,
             opening: opening.len(),
             is_turn: chat.messages.last().is_some_and(|m| m.role == Role::User),
@@ -189,7 +245,7 @@ impl Answer<'_> {
                 break;
             }
             self.count += 1;
-            if token == self.speaker.last {
+            if self.speaker.endings.contains(&token) {
                 self.has_ended = true;
                 break;
             }

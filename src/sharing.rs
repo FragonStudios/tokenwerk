@@ -21,14 +21,32 @@ pub struct Rules {
     pub pause: f64,
 }
 
+impl Rules {
+    pub fn drafts(&self, slots: usize) -> usize {
+        self.together
+            .iter()
+            .take(slots)
+            .skip(1)
+            .fold(self.alone.guessing.most, |n, r| n.max(r.guessing.most))
+    }
+}
+
 struct Text {
     prompt: Vec<u32>,
+    pending: Vec<crate::picture::Placed>,
+    excluded: Vec<std::ops::Range<usize>>,
     read: usize,
     writer: Option<Writer>,
     number: u64,
 }
 
 impl Text {
+    fn needs_image(&self, count: usize) -> bool {
+        self.pending
+            .last()
+            .is_some_and(|i| i.start <= self.read + count)
+    }
+
     fn rest(&self) -> usize {
         self.prompt.len() - self.read
     }
@@ -59,7 +77,7 @@ pub fn size_of_part(rest: usize, size: usize, most: usize, least: usize) -> usiz
     let size = size.min(most);
     match rest <= (size + size / 4).min(most) {
         true => rest,
-        false if rest - size < least => size - least,
+        false if size > least && rest - size < least => size - least,
         false => size,
     }
 }
@@ -103,9 +121,18 @@ impl Sharing {
             return Err(why);
         }
         self.kept.open(slot, &prompt, found);
+        let mut excluded = Vec::new();
+        for image in &prompt.images {
+            excluded.push(image.start..image.start + image.picture.plan.tokens());
+        }
         self.begun += 1;
         let read = found.map_or(0, |found| found.place);
+        let mut pending = prompt.images;
+        pending.retain(|i| i.start + i.picture.plan.tokens() > read + 1);
+        pending.reverse();
         self.texts[slot] = Some(Text {
+            pending,
+            excluded,
             prompt: prompt.words,
             read,
             writer: None,
@@ -214,8 +241,15 @@ impl Sharing {
     }
 
     fn is_time_to_read(&self, m: &dyn Model, slot: usize) -> bool {
-        let next = self.fastest + self.next_part(m, slot, true) as f64 * self.pace;
-        self.waited == 0.0 || self.waited + next <= self.rules.pause
+        if self.waited == 0.0 {
+            return true;
+        }
+        let count = self.next_part(m, slot, true);
+        let next = self.fastest + count as f64 * self.pace;
+        self.waited + next <= self.rules.pause
+            && !self.texts[slot]
+                .as_ref()
+                .is_some_and(|t| t.needs_image(count))
     }
 
     fn next_part(&self, m: &dyn Model, slot: usize, is_beside: bool) -> usize {
@@ -246,7 +280,13 @@ impl Sharing {
         let Some(text) = &mut self.texts[slot] else {
             return Vec::new();
         };
+        let preparing = text.needs_image(count);
         let mut read = || {
+            if preparing {
+                let image = text.pending.pop().unwrap();
+                m.place_image(slot, &image)?;
+                return Ok(Vec::new());
+            }
             let pos = text.read;
             let after = text.prompt.get(pos + count).copied();
             let copy = self.kept.wants(slot, pos, pos + count);
@@ -254,14 +294,17 @@ impl Sharing {
                 m.keep(slot, number, place)?;
             }
             let first = m.read_part(slot, &text.prompt[pos..pos + count], pos, after)?;
+            if is_beside || copy.is_some() {
+                m.pause()?;
+            }
             if let Some(copy) = copy {
                 self.kept.took(slot, copy);
             }
-            if is_beside {
-                m.pause()?;
-            }
             text.read += count;
             if let Some(first) = first {
+                for range in &text.excluded {
+                    text.prompt[range.clone()].fill(crate::repeats::SKIP);
+                }
                 text.writer = Some(Writer::new(&text.prompt, first, rule));
             }
             Ok(first.into_iter().collect())
@@ -274,7 +317,7 @@ impl Sharing {
             self.lent += time;
             self.waited += time;
         }
-        if news.is_ok() {
+        if news.is_ok() && !preparing {
             self.pace = self.pace.min(time / count.max(1) as f64);
             self.fastest = self.fastest.min(time);
         }

@@ -1,6 +1,6 @@
 use super::{
-    ADD, BEND, BLOCK, GAP, GATE, MAX_COLS, NORM, PICK, SILU, TILE_ROWS, WARP_TOKENS, WARPS, dot,
-    read_scales, read_words, relu2, rms_scale, warp_best, warp_sum, weight_fragment,
+    ADD, BEND, BLOCK, GAP, GATE, MAX_COLS, NORM, PICK, PLAIN, SILU, TILE_ROWS, WARP_TOKENS, WARPS,
+    dot, input, read_scales, read_words, relu2, rms_scale, warp_best, warp_sum, weight_fragment,
 };
 use crate::format::{Core, Format, SCALE_GROUP};
 use cuda_device::async_copy::{
@@ -24,23 +24,9 @@ pub mod gpu {
         }
     }
 
-    #[inline(always)]
-    unsafe fn input(x: *const f32, norm: *const f32, i: u32, n: u32, mode: u32, scale: f32) -> f32 {
-        unsafe {
-            let v = x.add(i as usize).read();
-            if mode == NORM {
-                v * scale * norm.add(i as usize).read()
-            } else if mode == SILU {
-                v / (1.0 + (-v).exp()) * x.add((i + n) as usize).read()
-            } else {
-                v
-            }
-        }
-    }
-
     #[kernel(unchecked_indexing)]
     #[launch_bounds(512)]
-    pub unsafe fn gemv<F: Format>(
+    pub unsafe fn gemv<F: Format, const TILED: bool, const VECTORS: usize>(
         w: *const u64,
         scales: *const u8,
         x: *const f32,
@@ -51,6 +37,7 @@ pub mod gpu {
         finish: u32,
         eps: f32,
         lines: *const u32,
+        tokens: u32,
     ) {
         static mut X: SharedArray<f32, MAX_COLS> = SharedArray::UNINIT;
         static mut S: SharedArray<f32, 8> = SharedArray::UNINIT;
@@ -73,49 +60,137 @@ pub mod gpu {
             };
             let first = line * cols as usize;
             let base = w.add(first / per_word);
-            let mut words_ahead = read_words(base.add(lane as usize), true);
-            let mut scales_ahead = read_scales::<F>(scales, first + lane as usize * per_word, true);
-            let mut scale = 1.0f32;
-            if mode == NORM {
-                scale = rms_scale(x, cols, eps, SharedArray::as_raw_mut_ptr(&raw mut S));
-            }
-            let mut i = tid;
-            while i < cols {
-                vector
-                    .add(i as usize)
-                    .write(input(x, norm, i, cols, mode, scale));
-                i += BLOCK;
-            }
-            thread::sync_threads();
-            let mut sum = 0.0f32;
-            let mut at = lane;
-            while at < words {
-                let (word, scale) = (words_ahead, scales_ahead);
-                if at + 128 < words {
-                    let next = at as usize + 128;
-                    let full = next + 64 < words as usize;
-                    words_ahead = read_words(base.add(next), full);
-                    scales_ahead = read_scales::<F>(scales, first + next * per_word, full);
-                }
-                let v = vector.add(at as usize * per_word);
-                sum = dot::<F>(word[0], v, scale[0], sum);
-                sum = dot::<F>(word[1], v.add(32 * per_word), scale[1], sum);
-                if at + 64 < words {
-                    sum = dot::<F>(word[2], v.add(64 * per_word), scale[2], sum);
-                    sum = dot::<F>(word[3], v.add(96 * per_word), scale[3], sum);
-                }
-                at += 128;
-            }
-            let sum = warp_sum(sum);
-            if lane == 0 {
-                let p = y.add(row);
-                p.write(if wanted == u32::MAX {
-                    f32::MIN
+            let step = if F::PACKING >= 4 { 32 } else { 128 };
+            let fetch = |at: u32| {
+                let p = base.add(at as usize);
+                let i = first + at as usize * per_word;
+                if F::PACKING >= 4 {
+                    let scale = F::scale(scales, i / SCALE_GROUP);
+                    ([p.read(), 0, 0, 0], [scale, 0., 0., 0.])
                 } else {
-                    finished(p, sum, finish)
-                });
+                    let full = at + 64 < words;
+                    (read_words(p, full), read_scales::<F>(scales, i, full))
+                }
+            };
+            let (mut words_ahead, mut scales_ahead) = fetch(lane);
+            let tile = MAX_COLS / VECTORS;
+            let token = thread::blockIdx_y() as usize * VECTORS;
+            let stride = cols as usize * if mode == SILU { 2 } else { 1 };
+            let source = |j: usize| x.add((token + j).min(tokens as usize - 1) * stride);
+            let mut factors = [1.0f32; VECTORS];
+            if mode == NORM {
+                let mut j = 0;
+                while j < VECTORS {
+                    if j > 0 {
+                        thread::sync_threads();
+                    }
+                    factors[j] = rms_scale(
+                        source(j),
+                        cols,
+                        eps,
+                        SharedArray::as_raw_mut_ptr(&raw mut S),
+                    );
+                    j += 1;
+                }
+            }
+            let mut sums = [0.0f32; VECTORS];
+            let mut start = 0;
+            loop {
+                let width = if TILED {
+                    (cols - start).min(tile as u32)
+                } else {
+                    cols
+                };
+                let mut i = tid;
+                while i < width {
+                    let mut j = 0;
+                    while j < VECTORS {
+                        vector.add(j * tile + i as usize).write(input(
+                            source(j),
+                            norm,
+                            start + i,
+                            cols,
+                            mode,
+                            factors[j],
+                        ));
+                        j += 1;
+                    }
+                    i += BLOCK;
+                }
+                thread::sync_threads();
+                let count = width / F::PER_WORD;
+                let mut at = lane;
+                while at < count {
+                    let (word, scale) = (words_ahead, scales_ahead);
+                    let next = start / F::PER_WORD + at + step;
+                    if next < words {
+                        (words_ahead, scales_ahead) = fetch(next);
+                    }
+                    let mut j = 0;
+                    while j < VECTORS {
+                        let v = vector.add(j * tile + at as usize * per_word);
+                        let mut sum = sums[j];
+                        sum = dot::<F>(word[0], v, scale[0], sum);
+                        if F::PACKING < 4 {
+                            sum = dot::<F>(word[1], v.add(32 * per_word), scale[1], sum);
+                            if at + 64 < count {
+                                sum = dot::<F>(word[2], v.add(64 * per_word), scale[2], sum);
+                                sum = dot::<F>(word[3], v.add(96 * per_word), scale[3], sum);
+                            }
+                        }
+                        sums[j] = sum;
+                        j += 1;
+                    }
+                    at += step;
+                }
+                start += width;
+                if !TILED || start == cols {
+                    break;
+                }
+                thread::sync_threads();
+            }
+            let mut j = 0;
+            while j < VECTORS {
+                let sum = warp_sum(sums[j]);
+                if lane == 0 && token + j < tokens as usize {
+                    let p = y.add((token + j) * (thread::gridDim_x() * WARPS) as usize + row);
+                    p.write(if wanted == u32::MAX {
+                        f32::MIN
+                    } else {
+                        finished(p, sum, finish)
+                    });
+                }
+                j += 1;
             }
         }
+    }
+
+    #[inline(always)]
+    unsafe fn split_row<C: Core, const MODE: u32>(
+        x: *const f32,
+        norm: *const f32,
+        high: *mut u16,
+        low: *mut u16,
+        n: u32,
+        scale: f32,
+    ) {
+        let row = thread::blockIdx_x() as usize * n as usize;
+        unsafe {
+            let x = x.add(row);
+            let mut i = thread::threadIdx_x();
+            while i < n {
+                let (a, b) = C::split(input(x, norm, i, n, MODE, scale));
+                high.add(row + i as usize).write(a);
+                low.add(row + i as usize).write(b);
+                i += BLOCK;
+            }
+        }
+    }
+
+    #[kernel(unchecked_indexing)]
+    #[launch_bounds(256)]
+    pub unsafe fn split_input<C: Core>(x: *const f32, high: *mut u16, low: *mut u16, n: u32) {
+        unsafe { split_row::<C, PLAIN>(x, core::ptr::null(), high, low, n, 1.0) }
     }
 
     #[kernel(unchecked_indexing)]
@@ -131,15 +206,9 @@ pub mod gpu {
         static mut S: SharedArray<f32, 8> = SharedArray::UNINIT;
         let row = thread::blockIdx_x() as usize * n as usize;
         unsafe {
-            let x = x.add(row);
-            let scale = rms_scale(x, n, eps, SharedArray::as_raw_mut_ptr(&raw mut S));
-            let mut i = thread::threadIdx_x();
-            while i < n {
-                let (a, b) = C::split(input(x, norm, i, n, NORM, scale));
-                high.add(row + i as usize).write(a);
-                low.add(row + i as usize).write(b);
-                i += BLOCK;
-            }
+            let sums = SharedArray::as_raw_mut_ptr(&raw mut S);
+            let scale = rms_scale(x.add(row), n, eps, sums);
+            split_row::<C, NORM>(x, norm, high, low, n, scale);
         }
     }
 
@@ -157,6 +226,7 @@ pub mod gpu {
         const LINE: u32,
         const RUN: u32,
         const FINISH: u32,
+        const SPLIT: bool,
     >(
         w: *const u8,
         scales: *const u8,
@@ -223,7 +293,7 @@ pub mod gpu {
             let fetch = |step: u32| {
                 let stage = stages.add((step % STAGES * stage_bytes) as usize);
                 let mut i = tid;
-                while i < 2 * block_tokens * copies {
+                while i < (if SPLIT { 2 } else { 1 }) * block_tokens * copies {
                     let (line, column) = (i / copies, i % copies * 16);
                     let line_offset = line * line_bytes;
                     let row = if line < block_tokens {
@@ -248,8 +318,17 @@ pub mod gpu {
                     let word = run.add(at as usize).read();
                     let place = (n / held * line_bytes + n % held * 4 * F::PACKING) as usize / 4;
                     let value = |i: u32| F::pack(F::value(word as u64, i)) as u64;
-                    let all = value(0) | value(1) << 16 | value(2) << 32 | value(3) << 48;
-                    (unpacked.add(place) as *mut u64).write(all);
+                    let four =
+                        |i| value(i) | value(i + 1) << 16 | value(i + 2) << 32 | value(i + 3) << 48;
+                    let out = unpacked.add(place) as *mut u64;
+                    out.write(four(0));
+                    if F::PACKING >= 4 {
+                        out.add(1).write(four(4));
+                    }
+                    if F::PACKING == 8 {
+                        out.add(2).write(four(8));
+                        out.add(3).write(four(12));
+                    }
                     n += threads;
                 }
             };
@@ -267,12 +346,14 @@ pub mod gpu {
             } else {
                 (side * half, 16, 32)
             };
+            let offset = |i: usize| i % 2 * near as usize + i / 2 * far as usize;
             let read_rows = |step: u32| {
                 let mut found = [1.0f32; 8];
                 if F::SCALED && step < steps {
                     #[unroll]
                     for k in 0..8usize {
-                        let row = weight_row(side_line + group + k as u32 * 8) as usize;
+                        let line = offset(k / 2) + k % 2 * 8;
+                        let row = weight_row(side_line + group + line as u32) as usize;
                         let at = row * cols as usize + (step * LINE / 2) as usize;
                         found[k] = F::scale(scales, at / SCALE_GROUP);
                     }
@@ -322,14 +403,15 @@ pub mod gpu {
                     for j in 0..4usize {
                         if q as u32 * 32 < LINE {
                             b[q][j] = input_fragment(highs.add(q * 8 + j * 8 * words));
-                            d[q][j] = input_fragment(lows.add(q * 8 + j * 8 * words));
+                            if SPLIT {
+                                d[q][j] = input_fragment(lows.add(q * 8 + j * 8 * words));
+                            }
                         }
                     }
                 }
                 #[unroll]
                 for i in 0..4usize {
-                    let line = i % 2 * near as usize + i / 2 * far as usize;
-                    let row = weights.add(line * pitch);
+                    let row = weights.add(offset(i) * pitch);
                     let first = weight_fragment(row, pitch);
                     let second = if LINE > 32 {
                         weight_fragment(row.add(8), pitch)
@@ -341,10 +423,14 @@ pub mod gpu {
                         if first_token + warp_column + j as u32 * 8 < tokens {
                             let mut sum = if F::SCALED { [0.0f32; 4] } else { c[i][j] };
                             sum = F::Core::mma(sum, first, b[0][j]);
-                            sum = F::Core::mma(sum, first, d[0][j]);
+                            if SPLIT {
+                                sum = F::Core::mma(sum, first, d[0][j]);
+                            }
                             if LINE > 32 {
                                 sum = F::Core::mma(sum, second, b[1][j]);
-                                sum = F::Core::mma(sum, second, d[1][j]);
+                                if SPLIT {
+                                    sum = F::Core::mma(sum, second, d[1][j]);
+                                }
                             }
                             if F::SCALED {
                                 #[unroll]
@@ -375,7 +461,9 @@ pub mod gpu {
                                 let (a, b) =
                                     F::Core::split(gate / (1.0 + (-gate).exp()) * c[i + 2][j][r]);
                                 gated_high.add(line + i * 16).write(a);
-                                gated_low.add(line + i * 16).write(b);
+                                if SPLIT {
+                                    gated_low.add(line + i * 16).write(b);
+                                }
                             }
                         } else {
                             let line = y.add(
